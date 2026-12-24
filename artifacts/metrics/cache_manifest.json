@@ -1,0 +1,25 @@
+{
+  "status": "VERIFIED_LEAK_FREE",
+  "n_videos": 1500,
+  "splits": {
+    "test": {
+      "target_0": 113,
+      "target_1": 112
+    },
+    "train": {
+      "target_0": 525,
+      "target_1": 525
+    },
+    "val": {
+      "target_0": 112,
+      "target_1": 113
+    }
+  },
+  "storage_mb": {
+    "clips_10fps_256": 1274.66,
+    "features_convnext_tiny": 321.74,
+    "clip_timestamps_npz": 0.86,
+    "total_mb": 1597.26
+  },
+  "next_step": "Save Notebook Output as Kaggle Dataset 'cv31-nexar-cache', then run Notebook 02 (CNN-LSTM + RQ2 Ablation)."
+}

@@ -1,0 +1,18 @@
+\begin{table*}[t]
+\centering
+\caption{Controlled RQ2 ablation on the fixed Nexar Test split ($N=225$, mean $\pm$ SD across 3 seeds). All variants share the exact same ConvNeXt-Tiny features, \texttt{split.csv}, and causal protocol.}
+\label{tab:rq2_ablation}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+Configuration & AP Overall (\%) & mAP$_{4H}$ (\%) & AP@0.5s & AP@1.0s & AP@1.5s & AP@2.0s & mTTA (s) \\
+\midrule
+CNN-LSTM + BCE (Baseline 1) & \textbf{68.62 $\pm$ 5.57} & 67.32 $\pm$ 3.46 & 69.19 & 67.74 & 66.52 & 65.81 & 3.314 $\pm$ 0.580 \\
+CNN-LSTM + ExpLoss & 65.05 $\pm$ 2.19 & 64.95 $\pm$ 2.03 & 67.04 & 65.17 & 63.96 & 63.63 & 3.398 $\pm$ 0.312 \\
+CNN-LSTM + AdaLEA & 65.91 $\pm$ 4.59 & 64.70 $\pm$ 1.87 & 66.28 & 64.89 & 64.06 & 63.56 & 3.689 $\pm$ 0.093 \\
+CNN-LSTM + CausalAttn + BCE & 61.18 $\pm$ 4.45 & 60.93 $\pm$ 4.41 & 61.34 & 61.17 & 60.70 & 60.49 & 3.373 $\pm$ 1.367 \\
+CNN-LSTM + CausalAttn + ExpLoss & 68.17 $\pm$ 3.42 & 66.86 $\pm$ 3.06 & 67.86 & 67.22 & 66.38 & 65.98 & 3.565 $\pm$ 0.074 \\
+CNN-LSTM + CausalAttn + AdaLEA & 65.93 $\pm$ 1.41 & 65.30 $\pm$ 1.15 & 65.92 & 65.58 & 65.00 & 64.68 & \textbf{3.963 $\pm$ 0.293} \\
+\bottomrule
+\end{tabular}}
+\end{table*}

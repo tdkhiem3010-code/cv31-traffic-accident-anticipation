@@ -1,0 +1,94 @@
+Device: cuda | CPU cores: 4
+  GPU 0: Tesla T4 (14.6 GB)
+  GPU 1: Tesla T4 (14.6 GB)
+Detected DATA_ROOT: /kaggle/input/competitions/nexar-collision-prediction
+Contents: ['sample_submission.csv', 'test', 'test.csv', 'train', 'train.csv']
+train.csv shape: (1500, 4)
+Columns: ['id', 'time_of_event', 'time_of_alert', 'target']
+     id  time_of_event  time_of_alert  target
+0  1924            NaN            NaN       0
+1   822           19.5         18.633       1
+2  1429            NaN            NaN       0
+3   208           19.8         19.233       1
+4  1904            NaN            NaN       0
+Detected train_video_dir: /kaggle/input/competitions/nexar-collision-prediction/train (1500 mp4 files)
+Đã khớp thành công 1500/1500 video MP4 (pos=750, neg=750).
+Positive videos with unusual time_of_event: 0
+{
+  "total_videos": 1500,
+  "n_positive": 750,
+  "n_negative": 750,
+  "corrupt_videos": 0,
+  "duration_sec": {
+    "min": 14.0,
+    "median": 40.130718954248366,
+    "max": 60.0
+  },
+  "fps": {
+    "min": 23.6,
+    "median": 30.0,
+    "max": 31.0
+  },
+  "resolutions": {
+    "1280x720": 1500
+  },
+  "positive_time_of_event_sec": {
+    "min": 3.032,
+    "median": 19.802,
+    "max": 56.8
+  },
+  "positive_time_of_alert_sec": {
+    "min": 1.966,
+    "median": 18.259,
+    "max": 55.467
+  },
+  "positive_lead_time_sec": {
+    "min": 0.0329999999999977,
+    "p25": 0.9862499999999996,
+    "median": 1.4329999999999998,
+    "p75": 2.0894999999999992,
+    "max": 4.466000000000001
+  },
+  "horizon_coverage": {
+    "0.5s": 750,
+    "1.0s": 750,
+    "1.5s": 750,
+    "2.0s": 750
+  }
+}
+[PASS] Strict pre-event bound verified: max(clip_end - time_of_event) = -0.0500s (< 0)
+
+Split summary & Length-Leakage Sanity Check:
+  train: total=1050 | pos=525 | neg=525 | length-only AUC=0.5048
+  val  : total= 225 | pos=113 | neg=112 | length-only AUC=0.5089
+  test : total= 225 | pos=112 | neg=113 | length-only AUC=0.4732
+Saved frozen split.csv (1500 rows) -> /kaggle/working/split.csv
+[PASS] Cached 1500 leak-free clips in 39.5 min | Total size: 1274.7 MB | Mean frames/clip: 146.3
+Downloading: "https://download.pytorch.org/models/convnext_tiny-983f1562.pth" to /root/.cache/torch/hub/checkpoints/convnext_tiny-983f1562.pth
+[PASS] Extracted 1,500 ConvNeXt-Tiny feature sequences in 7.1 min | Size: 321.7 MB
+=== FINAL AUDIT PASSED ===
+{
+  "status": "VERIFIED_LEAK_FREE",
+  "n_videos": 1500,
+  "splits": {
+    "test": {
+      "target_0": 113,
+      "target_1": 112
+    },
+    "train": {
+      "target_0": 525,
+      "target_1": 525
+    },
+    "val": {
+      "target_0": 112,
+      "target_1": 113
+    }
+  },
+  "storage_mb": {
+    "clips_10fps_256": 1274.66,
+    "features_convnext_tiny": 321.74,
+    "clip_timestamps_npz": 0.86,
+    "total_mb": 1597.26
+  },
+  "next_step": "Save Notebook Output as Kaggle Dataset 'cv31-nexar-cache', then run Notebook 02 (CNN-LSTM + RQ2 Ablation)."
+}

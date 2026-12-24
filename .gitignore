@@ -1,0 +1,48 @@
+# === STRICTLY EXCLUDED HELD-OUT EXTERNAL TEST SET ===
+test_videos/
+
+# === Large training artifacts & caches (store on Kaggle / Google Drive) ===
+artifacts/checkpoints/
+artifacts/cache/
+artifacts/exports/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.npy
+*.npz
+*.tar
+*.zip
+
+# Keep metadata, splits, configs, and lightweight metrics in git
+!artifacts/metrics/**
+!artifacts/splits/**
+
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# === Web / Next.js / Vercel ===
+web/node_modules/
+web/.next/
+web/out/
+web/.vercel/
+.env
+.env.local
+.env*.local
+
+# === OS / IDE ===
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

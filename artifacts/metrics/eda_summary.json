@@ -1,0 +1,42 @@
+{
+  "total_videos": 1500,
+  "n_positive": 750,
+  "n_negative": 750,
+  "corrupt_videos": 0,
+  "duration_sec": {
+    "min": 14.0,
+    "median": 40.130718954248366,
+    "max": 60.0
+  },
+  "fps": {
+    "min": 23.6,
+    "median": 30.0,
+    "max": 31.0
+  },
+  "resolutions": {
+    "1280x720": 1500
+  },
+  "positive_time_of_event_sec": {
+    "min": 3.032,
+    "median": 19.802,
+    "max": 56.8
+  },
+  "positive_time_of_alert_sec": {
+    "min": 1.966,
+    "median": 18.259,
+    "max": 55.467
+  },
+  "positive_lead_time_sec": {
+    "min": 0.0329999999999977,
+    "p25": 0.9862499999999996,
+    "median": 1.4329999999999998,
+    "p75": 2.0894999999999992,
+    "max": 4.466000000000001
+  },
+  "horizon_coverage": {
+    "0.5s": 750,
+    "1.0s": 750,
+    "1.5s": 750,
+    "2.0s": 750
+  }
+}

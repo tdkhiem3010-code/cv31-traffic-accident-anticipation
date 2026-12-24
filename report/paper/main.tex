@@ -1,0 +1,136 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[utf8]{inputenc}
+\usepackage[T5]{fontenc}
+\usepackage[vietnamese,english]{babel}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{hyperref}
+
+\title{CV-31: Early Traffic Accident Anticipation from Dashcam Videos:\\
+Causal Baselines, Anticipation Losses, and Real-Time Hybrid ADAS Deployment}
+
+\author{
+\IEEEauthorblockN{Tran Dinh Khiem (1871020334) \quad Dinh Quang Huy (1871020308)}
+\IEEEauthorblockA{Group 4 --- Computer Vision Capstone Project (CV-31)\\
+Faculty of Information Technology, Dai Nam University, Hanoi, Vietnam\\
+Repository: \url{https://github.com/tdkhiem3010-code/cv31-traffic-accident-anticipation}}
+}
+
+\begin{document}
+\selectlanguage{english}
+\maketitle
+
+\begin{abstract}
+Early traffic accident anticipation from monocular dashcam videos aims to issue collision warnings seconds before impact while suppressing false alarms during normal driving. Unlike retrospective accident detection, anticipation demands strictly causal inference with zero access to post-collision frames. In this study, we establish a leakage-free evaluation protocol on the real-world Nexar Dashcam Collision Prediction benchmark ($N=1{,}500$ balanced videos, stratified by video ID and pre-alert lead time, strictly truncated at $t \le t_{\text{event}} - 0.05\text{s}$ with duration-matched negative clips yielding length-only $\text{AUC} \approx 0.50$). Under this unified protocol, we reproduce three temporal architectures---feature-cached CNN-LSTM, end-to-end Causal TSM, and causal sliding-window VideoMAE---and quantify the trade-off among multi-horizon Average Precision ($\text{AP}@0.5\text{s}, 1.0\text{s}, 1.5\text{s}, 2.0\text{s}$), earliness ($\text{mTTA}$, $\text{TTA}@\text{R80}$), and false positive rate ($\text{FPR}$). On Nexar Test ($N=225$), VideoMAE-base+BCE achieves the highest overall AP ($80.48\%$) and lowest $\text{FPR}@\text{R80}$ ($34.2\%$), whereas pairing Causal Temporal Attention with \textsc{AdaLEA} achieves the strongest long-horizon $\text{AP}@2.0\text{s}$ ($69.28\%$) and extends lead time by $+0.94\text{s}$. Our 6-configuration, 3-seed RQ2 ablation further shows that adding Causal Temporal Attention alone under BCE degrades AP ($68.62\% \to 61.18\%$), while coupling it with \textsc{ExpLoss}/\textsc{AdaLEA} cuts variance and extends mean warning lead time to $3.963\text{s}$. Finally, we evaluate all frozen models on a sealed 13-video cross-domain suite alongside a deployable real-time Hybrid ADAS engine (\texttt{YOLO11s-960 + ByteTrack + Ego-TTC + V2V + Causal TSM}) running at $24\text{--}32\text{ms}$ ($\sim 32$~FPS) over WebSocket on an RTX~2060, achieving $100\%$ accident recall ($8/8$, $F_1=84.2\%$) and resolving distant third-party crashes missed by whole-frame encoders.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Traffic Accident Anticipation, Dashcam Video Understanding, Causal Temporal Modeling, Exponential Loss, AdaLEA, Nexar Dataset, Hybrid ADAS.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Road traffic crashes remain a leading global cause of mortality among young adults, driving widespread research into Vision-based Traffic Accident Detection (Vision-TAD) and Anticipation (Vision-TAA)~\cite{fang2023vision}. Whereas Vision-TAD localizes a crash window retrospectively, Vision-TAA must predict collision risk \emph{before} the moment of impact $t_{\text{event}}$, balancing two competing objectives: maximizing Time-to-Accident (TTA) so drivers or ADAS systems can react, while keeping the False Positive Rate (FPR) low enough to prevent alert fatigue during ordinary driving.
+
+Deploying Vision-TAA on realistic dashcam benchmarks such as Nexar~\cite{moura2025nexar} introduces subtle methodological pitfalls: (1) splitting frames rather than video IDs causes severe scene leakage; (2) using bidirectional temporal operators (e.g., offline TSM or bidirectional RNNs) leaks future crash cues into earlier timestamps; and (3) truncating positive clips at $t_{\text{event}}$ without matching negative clip lengths creates trivial duration shortcuts. Furthermore, whole-frame classifiers resized to $224\times 224$ frequently miss distant third-party two-vehicle collisions due to small pixel footprint and lack object-level explainability required for operational traffic safety systems.
+
+To address both scientific rigor and practical deployment within commodity GPU budgets (6--16~GB VRAM), we investigate two core research questions and validate a real-time Hybrid ADAS prototype:
+\begin{itemize}
+  \item \textbf{RQ1:} Under a strictly causal, leakage-free protocol on Nexar, how do CNN-LSTM, Online/Causal TSM, and causal sliding-window VideoMAE trade off multi-horizon AP ($0.5\text{s}$--$2.0\text{s}$), earliness (mTTA / TTA@R80), and FPR?
+  \item \textbf{RQ2:} Does replacing standard frame-wise BCE with early-warning losses (\textsc{ExpLoss}, \textsc{AdaLEA}) combined with Causal Temporal Attention and validation-set FPR calibration improve AP/TTA stability while controlling false alarms?
+\end{itemize}
+
+\section{Related Work}
+Early dashcam anticipation was formalized by Chan et al.~\cite{chan2016anticipating} on the DAD benchmark using Dynamic-Spatial-Attention RNNs and Exponential Loss (\textsc{ExpLoss}), which exponentially down-weights positive penalties far before $t_{\text{event}}$. Suzuki et al.~\cite{suzuki2018anticipating} extended \textsc{ExpLoss} into \textsc{AdaLEA}, dynamically shifting the loss decay anchor using validation mTTA to encourage progressively earlier predictions. Subsequent works incorporated spatio-temporal object graphs and Bayesian uncertainty (UString~\cite{bao2020uncertainty}), reinforcement learning with driver gaze supervision (DRIVE~\cite{bao2021drive}), and dynamic spatial-temporal attention (DSTA~\cite{karim2022dynamic}). Fang et al.~\cite{fang2023vision} surveyed 31 benchmarks and highlighted the distinction between generic traffic anomalies and safety-critical crashes.
+
+More recently, Moura et al.~\cite{moura2025nexar} introduced the Nexar Dashcam Collision Prediction benchmark featuring long ($\sim 40\text{s}$) diverse real-world driving videos annotated with $t_{\text{event}}$ and $t_{\text{alert}}$ but without bounding-box or gaze labels, motivating RGB-only temporal architectures. Recent 2024--2026 approaches explore LLM-assisted localization~\cite{liao2024when}, real-time detector feature reuse (RARE~\cite{song2025rare}), multi-modal context fusion (CAMERA~\cite{zhang2025camera}), collision-anchored self-supervised risk propagation (RiskProp~\cite{zou2026riskprop}), and VideoMAE-v2 zero-shot anticipation~\cite{li2026videomaev2}. Complementary real-time multi-object tracking frameworks such as YOLO11~\cite{jocher2024yolo11} and ByteTrack~\cite{zhang2022bytetrack} enable explicit vehicle trajectory prediction and explainable risk estimation on consumer GPUs.
+
+\section{Leak-Free Dataset Protocol}
+We evaluate on the labeled training corpus of Nexar Collision Prediction~\cite{moura2025nexar}, comprising $1{,}500$ HD ($1280\times 720$, median $30$~fps, median duration $40.13\text{s}$, $0$ corrupt files) videos balanced equally between $750$ collision/near-miss videos ($y=1$) and $750$ normal driving videos ($y=0$). For positive videos, $t_{\text{event}}$ ranges from $3.03\text{s}$ to $56.80\text{s}$ (median $19.80\text{s}$), $t_{\text{alert}}$ ranges from $1.97\text{s}$ to $55.47\text{s}$ (median $18.26\text{s}$), yielding a ground-truth lead time $t_{\text{event}} - t_{\text{alert}}$ with median $1.43\text{s}$ (min $0.03\text{s}$, max $4.47\text{s}$). All $750$ positive videos provide valid pre-event context across every horizon $H \in \{0.5, 1.0, 1.5, 2.0\}\text{s}$.
+
+Our anti-leakage protocol enforces four verified invariants:
+\begin{enumerate}
+  \item \textbf{Video-ID Stratified Split:} Fixed $70\%/15\%/15\%$ split ($1{,}050$ Train / $225$ Val / $225$ Test, \texttt{seed=42}) stratified jointly by target label and lead-time quartiles, guaranteeing zero video overlap.
+  \item \textbf{Hard Pre-Event Truncation:} Positive clips are sampled sequentially via exact frame grabbing at $10$~FPS and terminated strictly at $t_{\text{end}} \le t_{\text{event}} - 0.05\text{s}$ (verified $\max(t_{\text{clip}} - t_{\text{event}}) = -0.0500\text{s}$ across all $750$ positives), retaining up to $15\text{s}$ of pre-event context.
+  \item \textbf{Duration-Matched Negatives:} Negative clip durations within each split are sampled directly from the empirical positive clip-duration distribution. A length-only sanity check confirms zero duration shortcut ($\text{ROC-AUC} = 0.5048$ Train, $0.5089$ Val, $0.4732$ Test).
+  \item \textbf{Frozen External Test Suite:} Thirteen independently collected dashcam videos ($8$ accidents, $5$ normal driving) are strictly sealed during all training, model selection, and threshold calibration, and evaluated once after freezing all artifacts.
+\end{enumerate}
+
+\section{Methodology}
+Every architecture strictly satisfies temporal causality (unit-tested to $<10^{-6}$ perturbation invariance against future frames): the predicted collision risk $p_t = \sigma(z_t)$ at timestamp $t$ depends exclusively on frames $\{I_\tau : \tau \le t\}$.
+
+\subsection{Baselines (RQ1)}
+\begin{itemize}
+  \item \textbf{Baseline 1 (Causal CNN-LSTM):} Extracts per-frame $768$-D embeddings at $10$~FPS from ImageNet-1K pretrained ConvNeXt-Tiny~\cite{liu2022convnet} (center-cropped $224\times 224$), followed by a 2-layer unidirectional LSTM ($h=256$) and linear risk head. During training, we apply random causal start cropping and $15\%$ early-prefix hard-negative mining ($>6.5\text{s}$ before $t_{\text{event}}$) to prevent step-index memorization.
+  \item \textbf{Baseline 2 (Online/Causal TSM):} Adapts ResNet-34 with an online Temporal Shift Module~\cite{lin2019tsm} at $5$~FPS. Unlike offline TSM, which shifts channels from $t+1$, our causal shift moves $1/8$ of channels strictly forward from $t-1 \to t$ before each residual stage, trained end-to-end in FP16. Its streaming ring-buffer counterpart matches batch outputs to $2.2\times 10^{-8}$ and runs in $13.2\text{ms}$ on RTX~2060.
+  \item \textbf{Baseline 3 (Causal Sliding-Window VideoMAE):} Slides a strictly causal 16-frame window ($[t-3.0\text{s}, t]$ at $5$~FPS, stride $0.5\text{s}$) through Kinetics-pretrained \texttt{VideoMAE-base}~\cite{tong2022videomae}, feeding the resulting $768$-D spatio-temporal sequence into a causal recurrent head.
+\end{itemize}
+
+\subsection{Anticipation Losses, Causal Temporal Attention, and FPR Calibration (RQ2)}
+We compare three frame-level objectives on masked sequences:
+\begin{itemize}
+  \item \textbf{BCE:} Binary cross-entropy labeling frames within $3.0\text{s}$ of $t_{\text{event}}$ as positive and all other frames as negative.
+  \item \textbf{ExpLoss~\cite{chan2016anticipating}:} Weights positive hazard-zone frames by $w(t) = \exp(-\max(0, (t_{\text{event}} - t)/\tau_d))$ ($\tau_d = 2.0\text{s}$) while applying soft negative regularization to far pre-event normal driving ($>6.0\text{s}$ before crash).
+  \item \textbf{AdaLEA~\cite{suzuki2018anticipating}:} Dynamically shifts the decay anchor using validation mTTA from the preceding epoch: $w(t) = \exp(-\max(0, (t_{\text{event}} - t - \lambda_e)/\tau_d))$, where $\lambda_e$ is EMA-updated from $\text{mTTA}_{\text{val}}$ and clamped to $2.5\text{s}$.
+\end{itemize}
+To test whether temporal self-attention genuinely aids anticipation, we optionally insert a strictly causal local multi-head self-attention block (4 heads, causal upper-triangular mask restricted to the preceding $3.0\text{s}$) after the LSTM. Operating thresholds ($\tau_{\text{FPR5}}$, $\tau_{\text{FPR10}}$, $\tau_{\text{Best-F1}}$) are calibrated strictly on the validation split and frozen for test evaluation.
+
+\subsection{Real-Time Hybrid ADAS Object-Centric System}
+To bridge academic whole-frame anticipation and operational driver-assistance requirements (such as detecting distant third-party two-car collisions and providing visual explanations), we construct a 3-channel real-time Hybrid ADAS engine running over FastAPI WebSockets and Next.js:
+\begin{enumerate}
+  \item \textbf{Multi-Object Tracking \& Ego-TTC:} \texttt{YOLO11s}~\cite{jocher2024yolo11} at $960\text{px}$ paired with \texttt{ByteTrack}~\cite{zhang2022bytetrack} tracks cars, trucks, buses, motorcycles, bicycles, and pedestrians, estimating monocular pin-hole distance, lane occupancy, and optical scale-expansion Time-to-Collision ($\text{TTC}_{\text{ego}}$).
+  \item \textbf{Pairwise Vehicle-to-Vehicle (V2V) Collision Course:} For every tracked pair on compatible ground planes, we extrapolate relative velocity vectors to compute scale-invariant Time-to-Closest-Point-of-Approach ($\text{TCPA}$) and flag converging third-party hazards even outside the ego lane.
+  \item \textbf{Causal Deep Context Fusion:} Streams frames in parallel through our Kaggle-trained FP16 Online Causal TSM head, fusing $R_{\text{total}} = \max(R_{\text{ego}}, R_{\text{V2V}}, R_{\text{deep}})$ with 0.65s alert hysteresis to prevent HUD flicker.
+\end{enumerate}
+
+\section{Experimental Results}
+\subsection{RQ1: Multi-Architecture Comparison}
+Table~\ref{tab:rq1_main} and Fig.~\ref{fig:rq1_tradeoff} compare all three baselines alongside \texttt{VideoMAE + CausalAttn + AdaLEA} on the fixed Nexar Test split ($N=225$). Representation capacity produces a monotonic jump in overall AP and false-alarm suppression: static 2D \texttt{CNN-LSTM} ($68.62\%$ AP, $54.9\%$ $\text{FPR}@\text{R80}$) $\to$ end-to-end \texttt{Causal TSM} ($71.38\%$ AP, $51.3\%$ $\text{FPR}@\text{R80}$) $\to$ 3D \texttt{VideoMAE-base+BCE} ($80.48\%$ AP, $34.2\%$ $\text{FPR}@\text{R80}$). Crucially, \texttt{VideoMAE+BCE} reacts closer to impact ($\text{mTTA}=1.283\text{s}$), whereas applying \texttt{CausalAttn + AdaLEA} on VideoMAE shifts the operating point $+0.936\text{s}$ earlier ($\text{mTTA}=2.219\text{s}$, $\text{TTA}@\text{R80}=2.703\text{s}$) and achieves the highest long-horizon $\text{AP}@1.5\text{s}$ ($69.47\%$) and $\text{AP}@2.0\text{s}$ ($69.28\%$, $+3.32\%$ over BCE). On Causal TSM, Validation-calibrated operating points generalize tightly on Test: $\tau_{\text{FPR5}}$ yields $4.42\%$ actual Test FPR ($77.3\%$ Precision) and $\tau_{\text{FPR10}}$ yields $9.73\%$ actual Test FPR ($74.4\%$ Precision, $2.30\text{s}$ TTA).
+
+\input{tables/table_rq1_baselines.tex}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_rq1_horizons_and_tradeoff.png}
+  \caption{Multi-horizon AP across $H \in \{0.5, 1.0, 1.5, 2.0\}\text{s}$ (left) and earliness vs.\ false-alarm trade-off (right) on Nexar Test ($N=225$).}
+  \label{fig:rq1_tradeoff}
+\end{figure}
+
+\subsection{RQ2: Controlled Ablation Study}
+Table~\ref{tab:rq2_ablation} reports 3-seed mean $\pm$ SD results on fixed ConvNeXt-Tiny features (18 runs total). Two empirical findings stand out:
+\begin{enumerate}
+  \item \textbf{Attention alone under BCE is harmful:} Adding Causal Temporal Attention to BCE drops overall AP by $7.44$ points ($68.62\% \to 61.18\%$), inflates mTTA variance ($\pm 0.580\text{s} \to \pm 1.367\text{s}$), and worsens $\text{FPR}@\text{R80}$ ($54.9\% \to 64.9\%$).
+  \item \textbf{Loss--Attention synergy improves earliness and stability:} Pairing Causal Temporal Attention with \textsc{ExpLoss} restores high AP ($68.17\%$), reaches the best ConvNeXt $\text{AP}@2.0\text{s}$ ($65.98\%$), and cuts mTTA variance by $8\times$ ($\pm 0.074\text{s}$). Pairing it with \textsc{AdaLEA} yields the earliest warnings overall ($\text{mTTA}=3.963\text{s}$, $\text{TTA}@\text{R80}=4.316\text{s}$) and the lowest AP standard deviation across seeds ($\pm 1.41\%$).
+\end{enumerate}
+
+\input{tables/table_rq2_ablation.tex}
+
+\subsection{Cross-Domain External Evaluation and Real-Time Prototype}
+Table~\ref{tab:external_test} summarizes the single frozen evaluation on our 13 sealed out-of-domain dashcam videos ($8$ accidents across highways, roundabouts, e-scooters, and TeslaCam footage; $5$ normal European/daytime driving clips) on an NVIDIA GeForce RTX~2060 (6~GB). Three key observations emerge:
+\begin{itemize}
+  \item \textbf{Strong cross-domain ranking of 3D and \textsc{AdaLEA} models:} \texttt{VideoMAE-base+BCE} achieves the highest external AP ($86.3\%$) with $0.0\%$ FPR ($0/5$ false alarms, $100\%$ precision), while \texttt{VideoMAE+CausalAttn+AdaLEA} achieves the highest ROC-AUC ($82.5\%$). On ConvNeXt features, \textsc{AdaLEA} consistently outperforms BCE out-of-domain ($82.6\%$ vs.\ $76.2\%$ AP; $72.5\%$ vs.\ $62.5\%$ AUC; half the FPR at $20.0\%$ vs.\ $40.0\%$).
+  \item \textbf{Threshold shift on whole-frame classifiers:} Under strict Nexar $\tau_{\text{FPR10}}$ thresholds, whole-frame models achieve low recall ($0\text{--}37.5\%$) on unseen camera FOVs and distant third-party collisions (e.g., highway pile-ups and scooter crashes far ahead of the ego vehicle).
+  \item \textbf{Hybrid ADAS resolves recall and explainability:} Our \texttt{Hybrid ADAS} engine catches all $8/8$ external crashes ($100\%$ Recall, $76.9\%$ Accuracy, $84.2\%$ $F_1$), explicitly flagging converging third-party pairs via V2V crosshairs (Fig.~\ref{fig:adas_hud}). Under live $960\text{px}$ WebSocket streaming on RTX~2060, it runs at $24.2\text{ms}$ direct / $31.7\text{ms}$ end-to-end ($\sim 32$~FPS), and at $81.4\text{ms/frame}$ ($12.3$~FPS, faster than 10-FPS sampling) during full multi-resolution disk evaluation.
+\end{itemize}
+
+\input{tables/table_external_test.tex}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig_adas_hud_demo.png}
+  \caption{Pre-collision HUD output of the real-time Hybrid ADAS engine on an unseen highway dashcam clip, displaying tracked vehicles (\texttt{\#ID}, distance), ego-lane corridor, motion trajectories, and V2V collision-course crosshair ($28\text{ms}$ on RTX~2060).}
+  \label{fig:adas_hud}
+\end{figure}
+
+\section{Discussion and Limitations}
+Failure analysis on the 13 cross-domain videos reveals complementary error modes: whole-frame temporal encoders trained on Nexar excel at suppressing normal-driving false alarms ($0\%$ FPR for VideoMAE-BCE and TSM) but under-detect distant third-party collisions whose visual footprint is tiny after $224\times 224$ cropping. Conversely, geometry-driven Hybrid ADAS guarantees $100\%$ crash recall across unseen camera viewpoints, but triggered $3/5$ false positives on narrow European streets where oncoming buses or parked vehicles passed within $3.7\text{--}3.9\text{m}$ of the ego corridor. Bridging this gap requires camera-calibrated BEV homography and Vietnamese-road detector fine-tuning (dense motorbikes, night glare). As a research prototype, this software must never replace certified automotive ADAS systems.
+
+\section{Conclusion}
+We delivered a strictly causal, leakage-verified benchmark and real-time software prototype for early traffic accident anticipation (CV-31). Across three temporal baselines, an 18-run RQ2 ablation, and a sealed 13-video cross-domain test on RTX~2060, we quantified the exact trade-offs between precision, warning earliness, and false-alarm rate, demonstrating both the necessity of anticipation-aware losses (\textsc{ExpLoss}/\textsc{AdaLEA}) to unlock Causal Temporal Attention and the practical value of combining object-centric V2V/Ego-TTC geometry with causal deep context for real-time safety warnings. An interactive dashboard and live-connectable cockpit are publicly hosted at \url{https://cv31-traffic-accident-anticipation.vercel.app}.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}

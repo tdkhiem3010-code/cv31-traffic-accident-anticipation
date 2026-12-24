@@ -1,0 +1,16 @@
+\begin{table*}[t]
+\centering
+\caption{RQ1 main benchmark comparison across temporal architectures on the Nexar Test split ($N=225$, strictly pre-event causal evaluation).}
+\label{tab:rq1_main}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccccc}
+\toprule
+Model & AP Overall (\%) & mAP$_{4H}$ (\%) & AP@0.5s & AP@1.0s & AP@1.5s & AP@2.0s & mTTA (s) & FPR@R80 (\%) \\
+\midrule
+Baseline 1: CNN-LSTM (ConvNeXt-Tiny + BCE) & 68.62 & 67.32 & 69.19 & 67.74 & 66.52 & 65.81 & 3.314 & 54.9 \\
+Causal TSM (ResNet34) + BCE & 71.38 & 69.56 & 72.60 & 70.50 & 68.19 & 66.93 & 2.914 & 51.3 \\
+VideoMAE-base + BCE (Baseline 3) & 80.48 & 70.73 & 76.94 & 71.88 & 68.16 & 65.96 & 1.283 & 34.2 \\
+VideoMAE-base + CausalAttn + AdaLEA & 71.70 & 70.35 & 71.93 & 70.73 & 69.47 & 69.28 & 2.219 & 54.0 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
