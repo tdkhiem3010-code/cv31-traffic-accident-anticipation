@@ -7,7 +7,20 @@ const config: Config = {
     "./src/app/**/*.{js,ts,jsx,tsx,mdx}",
   ],
   theme: {
-    extend: {},
+    extend: {
+      fontFamily: {
+        sans: ["var(--font-inter)", "system-ui", "-apple-system", "sans-serif"],
+        mono: ["var(--font-jetbrains-mono)", "ui-monospace", "SFMono-Regular", "monospace"],
+      },
+      colors: {
+        surface: {
+          canvas: "#050811",
+          card: "#0B1120",
+          elevated: "#111827",
+          subtle: "#162033",
+        },
+      },
+    },
   },
   plugins: [],
 };

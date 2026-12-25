@@ -6,14 +6,14 @@ import {
   Camera,
   Car,
   CheckCircle2,
+  ChevronDown,
   Circle,
-  Cpu,
+  FileVideo,
   Gauge,
-  Layers,
   Play,
-  Radar,
   RotateCcw,
   ShieldAlert,
+  SlidersHorizontal,
   Square,
   Upload,
   Volume2,
@@ -115,7 +115,7 @@ function getContainedVideoRect(video: HTMLVideoElement, containerW: number, cont
   return { offX, offY, drawW, drawH };
 }
 
-/** Keep ALL vehicle bounding boxes, IDs, distances, trails, predicted arrows & V2V crosshairs intact. */
+/** Preserves all vehicle bounding boxes, IDs, distances, trails, predicted arrows & V2V crosshairs. */
 function drawADASHud(
   canvas: HTMLCanvasElement,
   video: HTMLVideoElement,
@@ -281,7 +281,7 @@ function drawADASHud(
     ctx.restore();
   }
 
-  // 4. Tactical Bounding Boxes on Every Vehicle & Road User (preserved intact!)
+  // 4. Tactical Bounding Boxes on Every Vehicle & Road User
   for (const tr of frame.tracks) {
     const x1 = px(tr.bbox[0]);
     const y1 = py(tr.bbox[1]);
@@ -343,6 +343,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   const [deepFusion, setDeepFusion] = useState<boolean>(true);
   const [showCorridor, setShowCorridor] = useState<boolean>(true);
@@ -354,13 +355,13 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   const [streaming, setStreaming] = useState<boolean>(false);
   const [recording, setRecording] = useState<boolean>(false);
   const [latest, setLatest] = useState<ADASFramePayload | null>(null);
-  // Smooth debounced display level (prevents rapid yellow/red flicker on top HUD)
   const [displayLevel, setDisplayLevel] = useState<0 | 1 | 2>(0);
-  const [displayReason, setDisplayReason] = useState<string>("Sẵn sàng giám sát toàn bộ phương tiện trên đường");
+  const [displayReason, setDisplayReason] = useState<string>("Sẵn sàng giám sát phương tiện & dự báo va chạm");
   const [history, setHistory] = useState<{ t: number; total: number; ego: number; v2v: number; deep: number }[]>([]);
   const [alertsLog, setAlertsLog] = useState<{ t: number; level: 1 | 2; reason: string; risk: number }[]>([]);
   const [statusError, setStatusError] = useState<string | null>(null);
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -492,7 +493,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   const resetSession = () => {
     setLatest(null);
     setDisplayLevel(0);
-    setDisplayReason("Sẵn sàng giám sát toàn bộ phương tiện trên đường");
+    setDisplayReason("Sẵn sàng giám sát phương tiện & dự báo va chạm");
     heldLevelRef.current = 0;
     levelHoldUntilRef.current = 0;
     setHistory([]);
@@ -597,7 +598,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
         }
       } else {
         if (!videoUrl || !videoRef.current) {
-          setStatusError("Hãy chọn 1 video camera hành trình trước.");
+          setStatusError("Hãy kéo thả hoặc chọn 1 video camera hành trình trước.");
           return;
         }
         videoRef.current.currentTime = 0;
@@ -635,7 +636,6 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
           const payload = msg as ADASFramePayload;
           setLatest(payload);
 
-          // Hold higher alert level smoothly for 650ms so top badge/banner NEVER flickers
           const nowMs = Date.now();
           if (payload.level >= heldLevelRef.current) {
             heldLevelRef.current = payload.level;
@@ -684,7 +684,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
       };
 
       ws.onerror = () => {
-        setStatusError("Không kết nối được WebSocket /ws/adas — kiểm tra Backend FastAPI trên cổng 8000.");
+        setStatusError("Không kết nối được máy chủ GPU (/ws/adas). Mở cv31.bat hoặc kiểm tra nút góc phải trên.");
         stopLive();
       };
 
@@ -692,28 +692,43 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
         setStreaming(false);
       };
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : "Không thể khởi chạy chế độ ADAS Live.");
+      setStatusError(err instanceof Error ? err.message : "Không thể khởi chạy chế độ ADAS.");
       stopLive();
     }
   };
 
   // Scrolling live 3-channel chart
-  const chartW = 820;
-  const chartH = 148;
+  const chartW = 860;
+  const chartH = 136;
   const pad = { top: 12, right: 14, bottom: 22, left: 38 };
   const plotW = chartW - pad.left - pad.right;
   const plotH = chartH - pad.top - pad.bottom;
 
-  const { minT, maxT, pathEgo, pathV2V, pathDeep } = useMemo(() => {
-    if (history.length === 0) return { minT: 0, maxT: 10, pathEgo: "", pathV2V: "", pathDeep: "" };
+  const { minT, maxT, pathEgo, pathV2V, pathDeep, areaTotal } = useMemo(() => {
+    if (history.length === 0) {
+      return { minT: 0, maxT: 10, pathEgo: "", pathV2V: "", pathDeep: "", areaTotal: "" };
+    }
     const tEnd = Math.max(10, history[history.length - 1].t);
     const tStart = Math.max(0, tEnd - 18);
     const vis = history.filter((p) => p.t >= tStart);
     const xOf = (t: number) => pad.left + ((t - tStart) / Math.max(1, tEnd - tStart)) * plotW;
     const yOf = (v: number) => pad.top + (1 - Math.min(1, Math.max(0, v))) * plotH;
-    const mk = (key: "ego" | "v2v" | "deep") =>
+    const mk = (key: "ego" | "v2v" | "deep" | "total") =>
       vis.map((p, i) => `${i === 0 ? "M" : "L"}${xOf(p.t).toFixed(1)},${yOf(p[key]).toFixed(1)}`).join(" ");
-    return { minT: tStart, maxT: tEnd, pathEgo: mk("ego"), pathV2V: mk("v2v"), pathDeep: mk("deep") };
+    const tot = mk("total");
+    const baseY = (pad.top + plotH).toFixed(1);
+    const area =
+      vis.length > 1
+        ? `${tot} L${xOf(vis[vis.length - 1].t).toFixed(1)},${baseY} L${xOf(vis[0].t).toFixed(1)},${baseY} Z`
+        : "";
+    return {
+      minT: tStart,
+      maxT: tEnd,
+      pathEgo: mk("ego"),
+      pathV2V: mk("v2v"),
+      pathDeep: mk("deep"),
+      areaTotal: area,
+    };
   }, [history, plotW, plotH]);
 
   const yOf = (v: number) => pad.top + (1 - Math.min(1, Math.max(0, v))) * plotH;
@@ -723,35 +738,42 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 items-start">
       <canvas ref={captureCanvasRef} className="hidden" />
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/mp4,video/quicktime,video/webm,video/x-msvideo,.mp4,.mov,.avi,.mkv"
+        className="hidden"
+        onChange={(e) => loadDroppedFile(e.target.files?.[0])}
+      />
 
-      {/* Main Cinema Viewport + Live Telemetry Chart (Center Stage — 9 cols on XL) */}
-      <div className="space-y-3 xl:col-span-9 order-1">
-        {/* Steady, Zero-Flicker, Zero-Layout-Shift Camera Container */}
-        <div className="overflow-hidden rounded-2xl border border-slate-800 bg-black shadow-2xl">
-          {/* Fixed-Height Non-Wrapping Status Header (never shifts video up/down or left/right!) */}
-          <div className="flex h-12 items-center justify-between gap-3 border-b border-slate-800/90 bg-slate-900/95 px-3.5">
+      {/* Primary Cinema Viewport + Live Telemetry Waveform */}
+      <section className="min-w-0 space-y-3 xl:col-span-9">
+        <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-[#03060d] shadow-2xl shadow-black/50">
+          {/* Fixed-Height Telemetry Header (Zero Flicker, Zero Layout Shift) */}
+          <div className="flex h-12 items-center justify-between gap-3 border-b border-slate-800/80 bg-surface-card px-3.5">
             <div className="flex min-w-0 flex-1 items-center gap-3">
-              {/* Fixed-width calm status pill — ZERO pulse, ZERO width shift */}
               <span
+                role="status"
+                aria-live="polite"
                 className={`inline-flex w-32 shrink-0 items-center justify-center gap-1.5 rounded-lg py-1 text-xs font-bold transition-colors duration-200 ${
                   isDanger
-                    ? "bg-red-600/90 text-white"
+                    ? "bg-red-600 text-white"
                     : isCaution
-                    ? "bg-amber-500/90 text-slate-950"
-                    : "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                    ? "bg-amber-400 text-slate-950"
+                    : "border border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
                 }`}
               >
                 {isDanger ? (
                   <>
-                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" /> NGUY HIỂM
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> NGUY HIỂM
                   </>
                 ) : isCaution ? (
                   <>
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> CHÚ Ý SỚM
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> CHÚ Ý SỚM
                   </>
                 ) : (
                   <>
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" /> AN TOÀN
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> AN TOÀN
                   </>
                 )}
               </span>
@@ -762,26 +784,32 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              <span className="hidden sm:inline-flex w-28 justify-center items-center gap-1.5 rounded-lg bg-slate-800/90 py-1 font-mono text-[11px] tabular-nums text-cyan-300">
-                <Car className="h-3.5 w-3.5 shrink-0" />
-                {latest ? `${latest.n_vehicles} xe · ${latest.latency_ms.toFixed(0)}ms` : "0 xe · --ms"}
+              <span className="hidden sm:inline-flex w-32 justify-center items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/80 py-1 font-mono text-[11px] tabular-nums text-cyan-300">
+                <Car className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                {latest ? `${latest.n_vehicles} xe · ${latest.latency_ms.toFixed(0)} ms` : "0 xe · -- ms"}
               </span>
               <button
+                type="button"
                 onClick={() => setSoundEnabled((s) => !s)}
-                className="inline-flex w-24 justify-center items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 py-1 text-xs text-slate-200 hover:bg-slate-700 transition"
+                aria-label={soundEnabled ? "Tắt âm thanh cảnh báo" : "Bật âm thanh cảnh báo"}
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
               >
-                {soundEnabled ? <Volume2 className="h-3.5 w-3.5 text-cyan-400" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
-                {soundEnabled ? "Còi: BẬT" : "Còi: TẮT"}
+                {soundEnabled ? (
+                  <Volume2 className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">{soundEnabled ? "Còi bật" : "Còi tắt"}</span>
               </button>
             </div>
           </div>
 
-          {/* Video + Pixel-Perfect Canvas HUD (Vehicle Boxes Kept 100% Intact!) */}
+          {/* 16:9 Video + Pixel-Perfect Vehicle/V2V Canvas HUD */}
           <div
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
-            className={`relative aspect-video w-full bg-black flex items-center justify-center transition ${
+            className={`relative aspect-video w-full bg-[#03060d] flex items-center justify-center transition-shadow ${
               isDragging ? "ring-2 ring-inset ring-cyan-400" : ""
             }`}
           >
@@ -800,39 +828,56 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
 
             <canvas ref={overlayCanvasRef} className="pointer-events-none absolute inset-0 h-full w-full" />
 
+            {/* Clean Single Empty-State Dropzone */}
             {!videoUrl && sourceMode === "video" && (
-              <div className="flex flex-col items-center gap-2 text-slate-500 p-6 text-center">
-                <Cpu className="h-10 w-10 text-cyan-500/50" />
-                <p className="text-sm font-medium text-slate-300">
-                  {isDragging
-                    ? "Thả file video vào đây để nạp ngay"
-                    : "Kéo thả video thẳng vào màn hình này (hoặc chọn ở bảng bên phải) rồi bấm \"Chạy ADAS\""}
-                </p>
-                <p className="text-xs text-slate-500 max-w-md">
-                  Nhận diện toàn bộ phương tiện, khoảng cách (m), quỹ đạo 1.2s tới và dự báo va chạm xe mình / 2 xe bất kỳ trên RTX 2060.
-                </p>
+              <div className="flex flex-col items-center gap-4 p-8 text-center max-w-md">
+                <div
+                  className={`flex h-14 w-14 items-center justify-center rounded-2xl border transition-colors ${
+                    isDragging
+                      ? "border-cyan-400 bg-cyan-500/15 text-cyan-300"
+                      : "border-slate-800 bg-surface-card text-cyan-400"
+                  }`}
+                >
+                  <Upload className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <div className="space-y-1.5">
+                  <p className="text-sm font-semibold text-slate-100">
+                    {isDragging ? "Thả video vào đây để nạp ngay" : "Kéo thả video camera hành trình vào đây"}
+                  </p>
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    Theo dõi từng phương tiện, khoảng cách (m), quỹ đạo 1.2s tới và cảnh báo sớm va chạm 2 xe (V2V).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-10 items-center gap-2 rounded-xl bg-cyan-400 px-5 text-xs font-bold text-slate-950 hover:bg-cyan-300 transition-colors cursor-pointer shadow-lg shadow-cyan-500/15"
+                >
+                  <FileVideo className="h-4 w-4" aria-hidden="true" />
+                  Chọn tệp video (.mp4)
+                </button>
               </div>
             )}
 
             {isDragging && (videoUrl || sourceMode === "webcam") && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm">
-                <div className="rounded-xl border border-dashed border-cyan-400 bg-slate-900/90 px-5 py-3 text-sm font-semibold text-cyan-200">
-                  Thả video vào đây để đổi tệp
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm">
+                <div className="rounded-xl border border-dashed border-cyan-400 bg-surface-card px-5 py-3 text-sm font-semibold text-cyan-200">
+                  Thả tệp vào đây để đổi video
                 </div>
               </div>
             )}
 
-            {/* Clean, Non-Flashing Dark-Glass Alert Pill (only shown during Caution/Danger, steady opacity) */}
+            {/* Steady Non-Flashing Alert Glass Pill */}
             {latest && (isDanger || isCaution) && (
               <div
-                className={`pointer-events-none absolute top-3 left-3 flex max-w-[78%] items-center gap-2 rounded-lg border-l-4 bg-slate-950/85 px-3 py-1.5 backdrop-blur-md shadow-lg transition-colors duration-200 ${
+                className={`pointer-events-none absolute top-3 left-3 flex max-w-[78%] items-center gap-2 rounded-lg border-l-4 bg-slate-950/88 px-3 py-1.5 backdrop-blur-md shadow-lg ${
                   isDanger ? "border-l-red-500 text-red-100" : "border-l-amber-400 text-amber-100"
                 }`}
               >
                 {isDanger ? (
-                  <ShieldAlert className="h-4 w-4 shrink-0 text-red-400" />
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-red-400" aria-hidden="true" />
                 ) : (
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
                 )}
                 <span className="truncate text-xs font-semibold">{displayReason}</span>
               </div>
@@ -840,280 +885,321 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
           </div>
         </div>
 
-        {/* Live 3-Channel Scrolling Risk Telemetry Chart */}
-        <div className="rounded-xl border border-slate-800 bg-slate-950/90 px-3.5 py-2.5">
-          <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-            <span className="font-semibold text-slate-200">
-              Biểu đồ rủi ro 3 kênh trực tiếp (18 giây gần nhất)
-            </span>
-            <div className="flex flex-wrap items-center gap-3.5 text-[11px] font-mono tabular-nums">
+        {/* Sleek Live 3-Channel Risk Waveform */}
+        <div className="rounded-2xl border border-slate-800/90 bg-surface-card px-4 py-3">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-200">Biểu đồ rủi ro 3 kênh (18s gần nhất)</span>
+            <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] tabular-nums">
               <span className="flex items-center gap-1.5 text-rose-400">
-                <span className="inline-block h-2 w-3 rounded bg-rose-500" />
-                Ego-TTC: {((latest?.risk_ego ?? 0) * 100).toFixed(0)}%
+                <span className="h-2 w-2 rounded-full bg-rose-500" aria-hidden="true" />
+                Ego-TTC {((latest?.risk_ego ?? 0) * 100).toFixed(0)}%
               </span>
               <span className="flex items-center gap-1.5 text-amber-300">
-                <span className="inline-block h-2 w-3 rounded bg-amber-400" />
-                2-Xe (V2V): {((latest?.risk_v2v ?? 0) * 100).toFixed(0)}%
+                <span className="h-2 w-2 rounded-full bg-amber-400" aria-hidden="true" />
+                V2V {((latest?.risk_v2v ?? 0) * 100).toFixed(0)}%
               </span>
               <span className="flex items-center gap-1.5 text-cyan-300">
-                <span className="inline-block h-2 w-3 rounded bg-cyan-400" />
-                AI TSM: {((latest?.risk_deep ?? 0) * 100).toFixed(0)}%
+                <span className="h-2 w-2 rounded-full bg-cyan-400" aria-hidden="true" />
+                TSM {((latest?.risk_deep ?? 0) * 100).toFixed(0)}%
               </span>
             </div>
           </div>
 
-          <svg viewBox={`0 0 ${chartW} ${chartH}`} className="w-full h-auto">
+          <svg viewBox={`0 0 ${chartW} ${chartH}`} className="w-full h-auto" role="img" aria-label="Biểu đồ rủi ro 3 kênh trực tiếp">
+            <defs>
+              <linearGradient id="liveRiskArea" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.16" />
+                <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.0" />
+              </linearGradient>
+            </defs>
             {[0, 0.25, 0.5, 0.75, 1].map((v) => (
               <g key={v}>
-                <line x1={pad.left} y1={yOf(v)} x2={pad.left + plotW} y2={yOf(v)} stroke="#1e293b" />
-                <text x={pad.left - 6} y={yOf(v) + 3.5} textAnchor="end" fontSize={9.5} fill="#94a3b8">
+                <line x1={pad.left} y1={yOf(v)} x2={pad.left + plotW} y2={yOf(v)} stroke="#1e293b" strokeWidth={1} />
+                <text x={pad.left - 8} y={yOf(v) + 3.5} textAnchor="end" fontSize={9.5} fill="#94a3b8" className="font-mono">
                   {Math.round(v * 100)}%
                 </text>
               </g>
             ))}
 
-            <line x1={pad.left} y1={yOf(cautionThr)} x2={pad.left + plotW} y2={yOf(cautionThr)} stroke="#f59e0b" strokeWidth={1.1} strokeDasharray="5 4" opacity={0.75} />
-            <line x1={pad.left} y1={yOf(dangerThr)} x2={pad.left + plotW} y2={yOf(dangerThr)} stroke="#ef4444" strokeWidth={1.3} strokeDasharray="5 4" opacity={0.85} />
+            <line x1={pad.left} y1={yOf(cautionThr)} x2={pad.left + plotW} y2={yOf(cautionThr)} stroke="#f59e0b" strokeWidth={1.1} strokeDasharray="5 4" opacity={0.7} />
+            <line x1={pad.left} y1={yOf(dangerThr)} x2={pad.left + plotW} y2={yOf(dangerThr)} stroke="#ef4444" strokeWidth={1.2} strokeDasharray="5 4" opacity={0.85} />
 
-            {pathDeep && <path d={pathDeep} fill="none" stroke="#22d3ee" strokeWidth={1.6} strokeOpacity={0.8} />}
-            {pathV2V && <path d={pathV2V} fill="none" stroke="#fbbf24" strokeWidth={2.1} />}
-            {pathEgo && <path d={pathEgo} fill="none" stroke="#f43f5e" strokeWidth={2.1} />}
+            {areaTotal && <path d={areaTotal} fill="url(#liveRiskArea)" />}
+            {pathDeep && <path d={pathDeep} fill="none" stroke="#22d3ee" strokeWidth={1.7} strokeOpacity={0.85} />}
+            {pathV2V && <path d={pathV2V} fill="none" stroke="#fbbf24" strokeWidth={2.2} />}
+            {pathEgo && <path d={pathEgo} fill="none" stroke="#f43f5e" strokeWidth={2.2} />}
 
             {[0, 0.25, 0.5, 0.75, 1].map((f) => {
               const t = minT + f * (maxT - minT);
               return (
-                <text key={f} x={pad.left + f * plotW} y={pad.top + plotH + 14} textAnchor="middle" fontSize={9.5} fill="#94a3b8">
+                <text key={f} x={pad.left + f * plotW} y={pad.top + plotH + 15} textAnchor="middle" fontSize={9.5} fill="#94a3b8" className="font-mono">
                   {t.toFixed(1)}s
                 </text>
               );
             })}
           </svg>
         </div>
-      </div>
+      </section>
 
-      {/* Right Compact Control & Telemetry Sidebar (3 cols on XL) */}
-      <div className="space-y-3 xl:col-span-3 order-2">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 space-y-3">
+      {/* Streamlined Tactical Sidebar */}
+      <aside className="min-w-0 space-y-3 xl:col-span-3">
+        {/* Controls Card */}
+        <div className="rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3.5">
           <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-200">
-              <Radar className="h-4 w-4 text-cyan-400" />
-              Điều khiển ADAS
+            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+              Điều khiển
             </h2>
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                streaming ? "bg-emerald-500/20 text-emerald-300" : "bg-slate-800 text-slate-400"
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold ${
+                streaming
+                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                  : "bg-slate-800/80 text-slate-400"
               }`}
             >
               <span className={`h-1.5 w-1.5 rounded-full ${streaming ? "bg-emerald-400" : "bg-slate-500"}`} />
-              {streaming ? "ĐANG QUÉT" : "CHỜ"}
+              {streaming ? "LIVE" : "CHỜ"}
             </span>
           </div>
 
-          {/* Source Switcher */}
-          <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-950 p-1 border border-slate-800">
+          {/* Source Mode Switch */}
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
             <button
+              type="button"
               onClick={() => {
                 stopLive();
                 setSourceMode("video");
               }}
-              className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold transition ${
-                sourceMode === "video" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:text-white"
+              className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                sourceMode === "video" ? "bg-slate-800 text-white" : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              <Upload className="h-3.5 w-3.5" /> Video
+              <FileVideo className="h-3.5 w-3.5" aria-hidden="true" /> Video
             </button>
             <button
+              type="button"
               onClick={() => {
                 stopLive();
                 setSourceMode("webcam");
               }}
-              className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold transition ${
-                sourceMode === "webcam" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:text-white"
+              className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                sourceMode === "webcam" ? "bg-slate-800 text-white" : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              <Camera className="h-3.5 w-3.5" /> Webcam
+              <Camera className="h-3.5 w-3.5" aria-hidden="true" /> Webcam
             </button>
           </div>
 
+          {/* Compact Selected File Pill (replaces bulky duplicate dropbox) */}
           {sourceMode === "video" && (
-            <label
-              onDragOver={handleDragOver}
-              onDragLeave={handleDragLeave}
-              onDrop={handleDrop}
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed p-3 text-center transition ${
-                isDragging
-                  ? "border-cyan-400 bg-cyan-500/10"
-                  : "border-slate-700 bg-slate-950/70 hover:border-cyan-500/70"
-              }`}
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2.5 text-left hover:border-cyan-500/60 transition-colors cursor-pointer"
             >
-              <Upload className="mb-1 h-5 w-5 text-cyan-400" />
-              <span className="text-xs font-medium text-slate-200 line-clamp-1 break-all">
-                {selectedFile ? selectedFile.name : "Kéo thả hoặc bấm chọn (.mp4)"}
-              </span>
-              <input
-                type="file"
-                accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.avi,.mkv"
-                className="hidden"
-                onChange={(e) => loadDroppedFile(e.target.files?.[0])}
-              />
-            </label>
+              <div className="flex min-w-0 items-center gap-2">
+                <Upload className="h-4 w-4 shrink-0 text-cyan-400" aria-hidden="true" />
+                <span className="truncate text-xs font-medium text-slate-200">
+                  {selectedFile ? selectedFile.name : "Chọn hoặc kéo thả tệp video..."}
+                </span>
+              </div>
+              {selectedFile && (
+                <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                  {(selectedFile.size / (1024 * 1024)).toFixed(1)} MB
+                </span>
+              )}
+            </button>
           )}
 
-          {/* Start / Stop Buttons */}
+          {/* Primary Action Row */}
           <div className="flex gap-2">
             {!streaming ? (
               <button
+                type="button"
                 onClick={startLive}
                 disabled={!backendConnected || (sourceMode === "video" && !selectedFile)}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-cyan-500 px-3 py-2.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-40 transition"
+                className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-cyan-400 px-3 text-xs font-bold text-slate-950 hover:bg-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
               >
-                <Play className="h-3.5 w-3.5" /> Chạy ADAS
+                <Play className="h-4 w-4 fill-current" aria-hidden="true" /> Chạy ADAS
               </button>
             ) : (
               <button
+                type="button"
                 onClick={stopLive}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-red-600 px-3 py-2.5 text-xs font-bold text-white hover:bg-red-500 transition"
+                className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-red-600 px-3 text-xs font-bold text-white hover:bg-red-500 transition-colors cursor-pointer"
               >
-                <Square className="h-3.5 w-3.5" /> Dừng quét
+                <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" /> Dừng quét
               </button>
             )}
             <button
+              type="button"
               onClick={toggleRecording}
               disabled={!streaming}
-              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition disabled:opacity-40 ${
+              aria-label={recording ? "Dừng và lưu clip demo" : "Ghi clip demo kèm khung ADAS"}
+              className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
                 recording
-                  ? "border-red-500/70 bg-red-600/20 text-red-300"
-                  : "border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  ? "border-red-500/70 bg-red-600/20 text-red-200"
+                  : "border-slate-800 bg-slate-900 text-slate-200 hover:bg-slate-800"
               }`}
-              title="Ghi lại video kèm khung ADAS (.webm)"
+              title="Ghi video kèm HUD (.webm)"
             >
-              <Circle className={`h-3 w-3 ${recording ? "fill-red-500 text-red-500" : "text-rose-400"}`} />
+              <Circle className={`h-3 w-3 ${recording ? "fill-red-500 text-red-500" : "text-rose-400"}`} aria-hidden="true" />
               {recording ? "Lưu" : "Ghi"}
             </button>
             <button
+              type="button"
               onClick={() => {
                 resetSession();
                 if (videoRef.current && sourceMode === "video") videoRef.current.currentTime = 0;
               }}
-              className="rounded-xl border border-slate-700 bg-slate-800 px-2.5 text-slate-300 hover:bg-slate-700"
-              title="Reset từ đầu"
+              aria-label="Đặt lại phiên giám sát về đầu"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer"
+              title="Đặt lại từ đầu"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
           {statusError && (
-            <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-2.5 text-[11px] text-red-200">
+            <div role="alert" className="rounded-xl border border-red-500/40 bg-red-950/40 p-2.5 text-[11px] leading-relaxed text-red-200">
               {statusError}
             </div>
           )}
 
-          {/* Compact Layer Toggles */}
-          <div className="space-y-1.5 border-t border-slate-800 pt-2.5 text-[11px]">
-            <div className="flex items-center gap-1 font-semibold text-slate-300 mb-1">
-              <Layers className="h-3 w-3 text-cyan-400" /> Lớp hiển thị
-            </div>
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input type="checkbox" checked={deepFusion} onChange={(e) => setDeepFusion(e.target.checked)} className="accent-cyan-500" />
-              AI Ngữ cảnh (Causal TSM)
-            </label>
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input type="checkbox" checked={showCorridor} onChange={(e) => setShowCorridor(e.target.checked)} className="accent-cyan-500" />
-              Hành lang làn đường
-            </label>
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input type="checkbox" checked={showTrails} onChange={(e) => setShowTrails(e.target.checked)} className="accent-cyan-500" />
-              Đuôi quỹ đạo &amp; mũi tên 1.2s
-            </label>
-          </div>
+          {/* Progressive Disclosure: Advanced Layers & Thresholds */}
+          <div className="border-t border-slate-800/80 pt-2.5">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              aria-expanded={showAdvanced}
+              className="flex w-full items-center justify-between py-1 text-xs font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                Lớp hiển thị &amp; Ngưỡng
+              </span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
+                  showAdvanced ? "rotate-180" : ""
+                }`}
+                aria-hidden="true"
+              />
+            </button>
 
-          {/* Threshold Sliders */}
-          <div className="space-y-2 border-t border-slate-800 pt-2.5 text-[11px]">
-            <div>
-              <div className="flex justify-between font-mono tabular-nums">
-                <span className="font-sans text-amber-300">Ngưỡng Chú ý</span>
-                <span className="text-amber-300">{(cautionThr * 100).toFixed(0)}%</span>
+            {showAdvanced && (
+              <div className="mt-2.5 space-y-3 text-xs">
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={deepFusion} onChange={(e) => setDeepFusion(e.target.checked)} className="accent-cyan-400" />
+                    AI Ngữ cảnh (Causal TSM)
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={showCorridor} onChange={(e) => setShowCorridor(e.target.checked)} className="accent-cyan-400" />
+                    Hành lang làn đường
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={showTrails} onChange={(e) => setShowTrails(e.target.checked)} className="accent-cyan-400" />
+                    Quỹ đạo &amp; mũi tên 1.2s
+                  </label>
+                </div>
+
+                <div className="space-y-2 border-t border-slate-800/80 pt-2.5">
+                  <div>
+                    <div className="flex justify-between text-[11px]">
+                      <label htmlFor="thr-caution" className="text-amber-300">Ngưỡng Chú ý</label>
+                      <span className="font-mono tabular-nums text-amber-300">{(cautionThr * 100).toFixed(0)}%</span>
+                    </div>
+                    <input
+                      id="thr-caution"
+                      type="range"
+                      min={0.2}
+                      max={0.7}
+                      step={0.01}
+                      value={cautionThr}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setCautionThr(v);
+                        if (v >= dangerThr) setDangerThr(Math.min(0.95, v + 0.1));
+                      }}
+                      className="w-full accent-amber-400"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[11px]">
+                      <label htmlFor="thr-danger" className="text-red-400">Ngưỡng Nguy hiểm</label>
+                      <span className="font-mono tabular-nums text-red-400">{(dangerThr * 100).toFixed(0)}%</span>
+                    </div>
+                    <input
+                      id="thr-danger"
+                      type="range"
+                      min={0.4}
+                      max={0.95}
+                      step={0.01}
+                      value={dangerThr}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setDangerThr(v);
+                        if (v <= cautionThr) setCautionThr(Math.max(0.2, v - 0.1));
+                      }}
+                      className="w-full accent-red-500"
+                    />
+                  </div>
+                </div>
               </div>
-              <input
-                type="range"
-                min={0.2}
-                max={0.7}
-                step={0.01}
-                value={cautionThr}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  setCautionThr(v);
-                  if (v >= dangerThr) setDangerThr(Math.min(0.95, v + 0.1));
-                }}
-                className="w-full accent-amber-400"
-              />
-            </div>
-            <div>
-              <div className="flex justify-between font-mono tabular-nums">
-                <span className="font-sans text-red-400">Ngưỡng Nguy hiểm</span>
-                <span className="text-red-400">{(dangerThr * 100).toFixed(0)}%</span>
-              </div>
-              <input
-                type="range"
-                min={0.4}
-                max={0.95}
-                step={0.01}
-                value={dangerThr}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  setDangerThr(v);
-                  if (v <= cautionThr) setCautionThr(Math.max(0.2, v - 0.1));
-                }}
-                className="w-full accent-red-500"
-              />
-            </div>
+            )}
           </div>
         </div>
 
-        {/* Compact 3-Channel Bars + Alert History */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 space-y-2.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-200 flex items-center gap-1.5">
-              <Gauge className="h-3.5 w-3.5 text-cyan-400" /> Mức rủi ro 3 kênh
-            </span>
-          </div>
+        {/* 3-Channel Meters & Event Log */}
+        <div className="rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3">
+          <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-slate-300">
+            <Gauge className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+            Rủi ro 3 kênh
+          </h2>
 
-          <div className="space-y-2 text-[11px]">
+          <div className="space-y-2.5 text-xs">
             {[
               { label: "Xe mình (Ego-TTC)", val: latest?.risk_ego ?? 0, bar: "bg-rose-500", txt: "text-rose-400" },
               { label: "2 xe hội tụ (V2V)", val: latest?.risk_v2v ?? 0, bar: "bg-amber-400", txt: "text-amber-300" },
-              { label: "AI Kaggle (TSM)", val: latest?.risk_deep ?? 0, bar: "bg-cyan-400", txt: "text-cyan-300" },
+              { label: "AI Ngữ cảnh (TSM)", val: latest?.risk_deep ?? 0, bar: "bg-cyan-400", txt: "text-cyan-300" },
             ].map((ch) => (
               <div key={ch.label}>
-                <div className="mb-0.5 flex justify-between font-mono tabular-nums">
-                  <span className="font-sans text-slate-400">{ch.label}</span>
-                  <span className={ch.txt}>{(ch.val * 100).toFixed(0)}%</span>
+                <div className="mb-1 flex justify-between">
+                  <span className="text-slate-300">{ch.label}</span>
+                  <span className={`font-mono tabular-nums font-semibold ${ch.txt}`}>
+                    {(ch.val * 100).toFixed(0)}%
+                  </span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                  <div className={`h-full ${ch.bar} transition-all duration-150`} style={{ width: `${Math.min(100, ch.val * 100)}%` }} />
+                  <div
+                    className={`h-full rounded-full ${ch.bar} transition-all duration-150`}
+                    style={{ width: `${Math.min(100, ch.val * 100)}%` }}
+                  />
                 </div>
               </div>
             ))}
           </div>
 
-          <div className="border-t border-slate-800 pt-2">
-            <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-              Nhật ký cảnh báo ({alertsLog.length})
+          <div className="border-t border-slate-800/80 pt-3">
+            <div className="mb-2 flex items-center justify-between text-[11px]">
+              <span className="font-semibold uppercase tracking-wider text-slate-400">Nhật ký sự kiện</span>
+              <span className="font-mono text-slate-400">{alertsLog.length}</span>
             </div>
             {alertsLog.length === 0 ? (
-              <p className="text-[11px] text-slate-500">Chưa có sự kiện vượt ngưỡng.</p>
+              <p className="text-xs text-slate-500">Chưa có cảnh báo vượt ngưỡng.</p>
             ) : (
-              <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1">
+              <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
                 {alertsLog.map((a, idx) => (
                   <div
                     key={idx}
-                    className={`rounded-lg border-l-2 px-2 py-1.5 text-[11px] leading-snug bg-slate-950/70 ${
-                      a.level === 2 ? "border-l-red-500 text-red-200" : "border-l-amber-400 text-amber-200"
+                    className={`rounded-lg border-l-2 bg-slate-950/75 px-2.5 py-2 text-[11px] leading-snug ${
+                      a.level === 2 ? "border-l-red-500" : "border-l-amber-400"
                     }`}
                   >
-                    <div className="flex justify-between font-mono text-[10px] opacity-80">
+                    <div className="flex justify-between font-mono text-[10px] text-slate-400 tabular-nums">
                       <span>t = {a.t.toFixed(1)}s</span>
-                      <span>{(a.risk * 100).toFixed(0)}%</span>
+                      <span className={a.level === 2 ? "text-red-400 font-semibold" : "text-amber-300 font-semibold"}>
+                        {(a.risk * 100).toFixed(0)}%
+                      </span>
                     </div>
                     <div className="mt-0.5 text-slate-200">{a.reason}</div>
                   </div>
@@ -1122,7 +1208,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             )}
           </div>
         </div>
-      </div>
+      </aside>
     </div>
   );
 }
