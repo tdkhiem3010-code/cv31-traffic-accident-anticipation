@@ -26,11 +26,11 @@ export default function HomePage() {
   const [serverOpen, setServerOpen] = useState<boolean>(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const checkBackend = async (urlToCheck: string) => {
-    setChecking(true);
+  const checkBackend = async (urlToCheck: string, silent = false) => {
+    if (!silent) setChecking(true);
     try {
       const res = await fetch(`${urlToCheck.replace(/\/$/, "")}/api/health`, {
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(3000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data: HealthResponse = await res.json();
@@ -38,19 +38,25 @@ export default function HomePage() {
     } catch {
       setHealth(null);
     } finally {
-      setChecking(false);
+      if (!silent) setChecking(false);
     }
   };
 
   useEffect(() => {
     const paramApi = new URLSearchParams(window.location.search).get("api")?.trim();
-    if (paramApi && /^https?:\/\//i.test(paramApi)) {
-      setApiUrl(paramApi);
-      checkBackend(paramApi);
-    } else {
-      checkBackend(DEFAULT_API);
-    }
+    const initial = paramApi && /^https?:\/\//i.test(paramApi) ? paramApi : DEFAULT_API;
+    setApiUrl(initial);
+    checkBackend(initial);
   }, []);
+
+  // Auto-reconnect every 2.5s while backend is still booting (stops once connected)
+  useEffect(() => {
+    if (health) return;
+    const id = window.setInterval(() => {
+      checkBackend(apiUrl, true);
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [health, apiUrl]);
 
   useEffect(() => {
     if (!serverOpen) return;

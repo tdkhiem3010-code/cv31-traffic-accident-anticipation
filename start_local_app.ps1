@@ -6,5 +6,12 @@ Start-Process powershell -WorkingDirectory $root -ArgumentList "-NoExit", "-Comm
 $webCmd = if (Test-Path (Join-Path $root "web\.next")) { "npm run start" } else { "npm run dev" }
 Write-Host "Starting CV-31 Next.js Web App ($webCmd) on http://localhost:3000 ..." -ForegroundColor Green
 Start-Process powershell -WorkingDirectory (Join-Path $root "web") -ArgumentList "-NoExit", "-Command", $webCmd
-Start-Sleep -Seconds 3
+
+Write-Host "Waiting for GPU Backend (127.0.0.1:8000) to finish loading..." -ForegroundColor Yellow
+for ($i = 0; $i -lt 30; $i++) {
+    try {
+        if ((Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/health" -UseBasicParsing -TimeoutSec 1).StatusCode -eq 200) { break }
+    } catch {}
+    Start-Sleep -Milliseconds 500
+}
 Start-Process "http://localhost:3000"
