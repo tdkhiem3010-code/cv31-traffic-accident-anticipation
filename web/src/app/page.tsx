@@ -5,16 +5,21 @@ import {
   BarChart3,
   ChevronDown,
   Cpu,
-  Film,
   Radar,
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
 import ADASLiveCockpit from "@/components/ADASLiveCockpit";
-import LivePredictor, { type HealthResponse } from "@/components/LivePredictor";
 import BenchmarkDashboard from "@/components/BenchmarkDashboard";
 
-type ActiveView = "live" | "batch" | "benchmarks";
+interface HealthResponse {
+  status: string;
+  device: string;
+  cuda_available: boolean;
+  gpu_name: string | null;
+}
+
+type ActiveView = "live" | "benchmarks";
 
 const DEFAULT_API = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
@@ -107,14 +112,13 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Primary 3-Mode Segmented Navigation */}
+          {/* Primary 2-Mode Segmented Navigation */}
           <nav
             aria-label="Chế độ hệ thống"
-            className="order-3 grid w-full grid-cols-3 gap-1 rounded-xl border border-slate-800/90 bg-surface-card p-1 sm:order-2 sm:flex sm:w-auto"
+            className="order-3 grid w-full grid-cols-2 gap-1 rounded-xl border border-slate-800/90 bg-surface-card p-1 sm:order-2 sm:flex sm:w-auto"
           >
             {[
               { id: "live" as const, label: "ADAS Trực tiếp", shortLabel: "ADAS Live", icon: Radar },
-              { id: "batch" as const, label: "Phân tích Sâu", shortLabel: "Phân tích", icon: Film },
               { id: "benchmarks" as const, label: "Kết quả Nghiên cứu", shortLabel: "Nghiên cứu", icon: BarChart3 },
             ].map(({ id, label, shortLabel, icon: Icon }) => {
               const active = view === id;
@@ -228,13 +232,11 @@ export default function HomePage() {
 
       {/* Main Content Workspace */}
       <main className="mx-auto w-full max-w-[1480px] flex-1 px-4 py-4 sm:px-6">
-        {view === "live" && (
+        {view === "live" ? (
           <ADASLiveCockpit apiUrl={apiUrl} backendConnected={Boolean(health)} />
+        ) : (
+          <BenchmarkDashboard />
         )}
-        {view === "batch" && (
-          <LivePredictor apiUrl={apiUrl} health={health} />
-        )}
-        {view === "benchmarks" && <BenchmarkDashboard />}
       </main>
 
       <footer className="mt-auto border-t border-slate-800/60 py-3.5 px-4 text-center text-[11px] text-slate-500">

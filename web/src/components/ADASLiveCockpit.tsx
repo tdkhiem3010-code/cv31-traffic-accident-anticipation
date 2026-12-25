@@ -870,7 +870,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             {/* Steady Non-Flashing Alert Glass Pill */}
             {latest && (isDanger || isCaution) && (
               <div
-                className={`pointer-events-none absolute top-3 left-3 flex max-w-[78%] items-center gap-2 rounded-lg border-l-4 bg-slate-950/88 px-3 py-1.5 backdrop-blur-md shadow-lg ${
+                className={`pointer-events-none absolute top-3 left-3 flex max-w-[78%] items-center gap-2 rounded-lg border-l-4 bg-slate-950/90 px-3 py-1.5 backdrop-blur-md shadow-lg ${
                   isDanger ? "border-l-red-500 text-red-100" : "border-l-amber-400 text-amber-100"
                 }`}
               >
