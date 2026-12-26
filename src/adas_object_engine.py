@@ -36,6 +36,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 from ultralytics import YOLO
 
+from src.depth_3d import MetricDepth3DEstimator
 from src.models import CausalPhysicsVisionNet
 from src.online_streamer import OnlineTSMStreamer
 from src.physics_fusion import (
@@ -103,6 +104,7 @@ class TrackState:
         x_m: float,
         conf: float,
         far_scan: bool,
+        is_occluded: bool = False,
     ) -> TrackObs:
         x1, y1, x2, y2 = self.kf.get_box()
         w = max(6.0, x2 - x1)
@@ -120,16 +122,25 @@ class TrackState:
         else:
             dt = max(0.03, t - self.last_seen_t) if self.last_seen_t > 0 else 0.1
             prev_d = self.ema_dist
-            self.ema_dist = 0.42 * dist_m + 0.58 * self.ema_dist
+            # Lock 1: Responsive EMA when unoccluded (cuts lag on fast chargers); heavily damped when occluded
+            d_alpha = 0.22 if is_occluded else 0.65
+            self.ema_dist = d_alpha * dist_m + (1.0 - d_alpha) * self.ema_dist
             raw_vz = float(np.clip((self.ema_dist - prev_d) / dt, -45.0, 45.0))
+            if is_occluded and self.history:
+                px_shift = abs(cx - self.history[-1].cx) + abs(cy - self.history[-1].cy)
+                if px_shift < 5.0:
+                    raw_vz *= 0.20
             self.prev_vz = self.ema_vz
-            self.ema_vz = 0.45 * raw_vz + 0.55 * self.ema_vz
+            vz_alpha = 0.30 if is_occluded else 0.62
+            self.ema_vz = vz_alpha * raw_vz + (1.0 - vz_alpha) * self.ema_vz
             raw_az = float(np.clip((self.ema_vz - self.prev_vz) / dt, -18.0, 18.0))
             self.ema_az = 0.35 * raw_az + 0.65 * self.ema_az
 
             if self.history:
                 raw_vx_m = float(np.clip((x_m - self.history[-1].x_m) / dt, -20.0, 20.0))
-                self.ema_vx_m = 0.45 * raw_vx_m + 0.55 * self.ema_vx_m
+                if is_occluded:
+                    raw_vx_m *= 0.35
+                self.ema_vx_m = 0.55 * raw_vx_m + 0.45 * self.ema_vx_m
 
         obs = TrackObs(
             t=t, cx=cx, cy=cy, w=w, h=h, x1=x1, y1=y1, x2=x2, y2=y2,
@@ -226,6 +237,7 @@ class ADASObjectEngine:
         far_imgsz: int = 576,
         conf: float = 0.16,
         enable_far_scan: bool = True,
+        enable_depth_3d: bool = True,
     ) -> None:
         self.device_str = device or ("cuda" if torch.cuda.is_available() else "cpu")
         if self.device_str.startswith("cuda"):
@@ -237,6 +249,7 @@ class ADASObjectEngine:
         self.far_imgsz = int(far_imgsz)
         self.conf = float(conf)
         self.enable_far_scan = bool(enable_far_scan)
+        self.enable_depth_3d = bool(enable_depth_3d)
 
         # Clean zero-warning FP16 inference compatible with Ultralytics 8.3 & 8.4+
         self._fp16_kw: dict[str, Any] = {}
@@ -249,6 +262,14 @@ class ADASObjectEngine:
 
         self.yolo_weights = yolo_weights
         self.yolo = YOLO(yolo_weights)
+
+        # Metric 3D Depth Estimator (Depth-Anything-V2-Metric-Outdoor-Small FP16)
+        self.depth_3d: MetricDepth3DEstimator | None = None
+        if self.enable_depth_3d:
+            try:
+                self.depth_3d = MetricDepth3DEstimator(device=self.device_str)
+            except Exception:
+                self.depth_3d = None
 
         self.tsm: OnlineTSMStreamer | None = None
         if tsm_checkpoint is not None and Path(tsm_checkpoint).exists():
@@ -271,6 +292,9 @@ class ADASObjectEngine:
         self.ema_v2v: float = 0.0
         self.ema_deep: float = 0.0
         self.ema_ai_v2: float = 0.0
+        self.prev_brightness: float | None = None
+        self.prev_risk_total: float = 0.0
+        self.danger_streak: int = 0
         self.frame_counter: int = 0
         self.last_t: float = -1.0
 
@@ -308,24 +332,53 @@ class ADASObjectEngine:
         self.ema_v2v = 0.0
         self.ema_deep = 0.0
         self.ema_ai_v2 = 0.0
+        self.prev_brightness = None
+        self.prev_risk_total = 0.0
+        self.danger_streak = 0
         self.frame_counter = 0
         self.last_t = -1.0
         self.fusion_state = None
         if self.tsm is not None:
             self.tsm.reset()
+        if getattr(self, "depth_3d", None) is not None:
+            self.depth_3d.reset()
 
     def _estimate_distance_and_lateral(
-        self, cls_id: int, cx: float, h_px: float, w_px: float, img_w: int, img_h: int
+        self,
+        cls_id: int,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        img_w: int,
+        img_h: int,
+        depth_map: np.ndarray | None = None,
+        is_occluded: bool = False,
     ) -> tuple[float, float]:
         info = ROAD_CLASSES.get(cls_id, ROAD_CLASSES[2])
+        cx = 0.5 * (x1 + x2)
+        w_px = max(6.0, x2 - x1)
+        h_px = max(6.0, y2 - y1)
         fx = 0.65 * img_w
         fy = 1.15 * img_h
         dist_h = (fy * info["height_m"]) / max(h_px, 5.0)
-        # Blend width-based distance softly when vehicle is seen straight-on (stabilizes SUVs/sedans)
         dist_w = (fx * info["width_m"]) / max(w_px, 6.0)
         aspect = w_px / max(h_px, 1.0)
-        dist_m = (0.75 * dist_h + 0.25 * dist_w) if (0.75 <= aspect <= 1.65) else dist_h
-        dist_m = float(np.clip(dist_m, 1.5, 145.0))
+        pinhole_m = float(np.clip((0.75 * dist_h + 0.25 * dist_w) if (0.75 <= aspect <= 1.65) else dist_h, 1.5, 145.0))
+
+        # Fuse real Metric 3D Depth (Depth-Anything-V2) when available — immune to occluded height shrinkage!
+        if depth_map is not None and getattr(self, "depth_3d", None) is not None:
+            z_3d, z_iqr = self.depth_3d.sample_box_depth(depth_map, x1, y1, x2, y2, img_w, img_h, cls_id=cls_id)
+            if is_occluded:
+                dist_m = z_3d
+            elif z_iqr < max(6.5, 0.40 * z_3d):
+                dist_m = 0.85 * z_3d + 0.15 * pinhole_m
+            else:
+                dist_m = 0.65 * z_3d + 0.35 * pinhole_m
+            dist_m = float(np.clip(dist_m, 1.5, 140.0))
+        else:
+            dist_m = pinhole_m
+
         x_m = float(((cx - img_w * 0.5) / max(fx, 1.0)) * dist_m)
         return dist_m, x_m
 
@@ -404,6 +457,7 @@ class ADASObjectEngine:
         cam_dy: float,
         img_w: int,
         img_h: int,
+        depth_map: np.ndarray | None = None,
     ) -> list[int]:
         """Two-stage ByteTrack-style Hungarian association using GMC-predicted 2nd-order Kalman boxes."""
         # 1. Predict all existing tracks forward with camera motion compensation
@@ -451,6 +505,13 @@ class ADASObjectEngine:
         low_dets = [i for i in unmatched_dets if dets[i][5] < 0.28]
         run_matching(list(unmatched_tracks), low_dets, min_score=0.26)
 
+        # Precompute occlusion flags: a box is occluded if a LOWER-y2 (closer foreground) box overlaps it >= 0.16 IoU
+        def _is_box_occluded(box: tuple[float, float, float, float]) -> bool:
+            for ox1, oy1, ox2, oy2, _, _, _ in dets:
+                if oy2 > box[3] + 4.0 and _box_iou(box, (ox1, oy1, ox2, oy2)) >= 0.16:
+                    return True
+            return False
+
         active_ids: list[int] = []
         # Update matched tracks
         for tid, di in matched_pairs:
@@ -460,10 +521,11 @@ class ADASObjectEngine:
             if cf > 0.42:
                 st.cls_id = cls_id
             bx1, by1, bx2, by2 = st.kf.get_box()
+            occ = _is_box_occluded((bx1, by1, bx2, by2))
             dist_m, x_m = self._estimate_distance_and_lateral(
-                st.cls_id, 0.5 * (bx1 + bx2), max(6.0, by2 - by1), max(6.0, bx2 - bx1), img_w, img_h
+                st.cls_id, bx1, by1, bx2, by2, img_w, img_h, depth_map=depth_map, is_occluded=occ
             )
-            st.record_observation(t_sec, dist_m, x_m, conf=cf, far_scan=is_far)
+            st.record_observation(t_sec, dist_m, x_m, conf=cf, far_scan=is_far, is_occluded=occ)
             active_ids.append(tid)
 
         # Spawn new tracks: slightly lower conf bar for pedestrians/cyclists/motorbikes
@@ -476,10 +538,11 @@ class ADASObjectEngine:
             self._next_track_id += 1
             kf = ConstantAccelKalmanBox(0.5 * (x1 + x2), 0.5 * (y1 + y2), max(6.0, x2 - x1), max(6.0, y2 - y1))
             st = TrackState(track_id=tid, cls_id=cls_id, kf=kf)
+            occ = _is_box_occluded((x1, y1, x2, y2))
             dist_m, x_m = self._estimate_distance_and_lateral(
-                cls_id, 0.5 * (x1 + x2), max(6.0, y2 - y1), max(6.0, x2 - x1), img_w, img_h
+                cls_id, x1, y1, x2, y2, img_w, img_h, depth_map=depth_map, is_occluded=occ
             )
-            st.record_observation(t_sec, dist_m, x_m, conf=cf, far_scan=is_far)
+            st.record_observation(t_sec, dist_m, x_m, conf=cf, far_scan=is_far, is_occluded=occ)
             self.tracks[tid] = st
             active_ids.append(tid)
 
@@ -497,11 +560,12 @@ class ADASObjectEngine:
         t_sec: float,
         enable_deep_fusion: bool = True,
         enable_far_scan: bool | None = None,
+        show_depth: bool = False,
         caution_threshold: float = 0.45,
         danger_threshold: float = 0.72,
         return_features: bool = False,
     ) -> dict[str, Any]:
-        """Run 1 real-time causal Level-2 ADAS frame."""
+        """Run 1 real-time causal Level-2 Pro + Metric 3D ADAS frame (12 scenarios + 4 locks)."""
         t0 = time.perf_counter()
         img_h, img_w = frame_bgr.shape[:2]
 
@@ -513,8 +577,13 @@ class ADASObjectEngine:
 
         use_far = self.enable_far_scan if enable_far_scan is None else bool(enable_far_scan)
 
-        # 1. Detect all vehicles (Full-Frame YOLO11m + Smart Horizon Far-Scan)
+        # 1. Detect all vehicles/pedestrians (Full-Frame YOLO11m-896 + Smart Horizon Far-Scan 576)
         dets = self._detect_with_far_scan(frame_bgr, use_far_scan=use_far)
+
+        # 1B. Metric 3D Depth Map (Depth-Anything-V2-Metric-Outdoor-Small FP16)
+        depth_map: np.ndarray | None = None
+        if getattr(self, "depth_3d", None) is not None:
+            depth_map = self.depth_3d.estimate(frame_bgr)
 
         # 2. Global Motion Compensation (GMC), Ego Speed/Yaw, & Environment (Night / Rain-Fog / Glare)
         det_boxes = [(d[0], d[1], d[2], d[3]) for d in dets]
@@ -524,12 +593,17 @@ class ADASObjectEngine:
         ego_yaw = float(env["ego_yaw_rad_s"])
         night_s = float(env["night_score"])
         fog_rain_s = float(env["fog_rain_score"])
-        # Weather safety multiplier (rain/night increases stopping distance!)
+        cur_bright = float(env["brightness"])
+        # Lock 4A: Detect sudden 1-frame wiper sweep or headlight glare flash
+        frame_glitch = (
+            self.prev_brightness is not None and abs(cur_bright - self.prev_brightness) > 0.14
+        )
+        self.prev_brightness = cur_bright
         weather_mult = 1.0 + 0.28 * fog_rain_s + 0.18 * night_s
 
-        # 3. Camera-Compensated 2nd-Order Kalman Tracking
+        # 3. Camera-Compensated 2nd-Order Kalman Tracking fused with real Metric 3D Depth
         active_ids = self._associate_and_update_tracks(
-            dets, t_sec, dt, float(env["cam_dx"]), float(env["cam_dy"]), img_w, img_h
+            dets, t_sec, dt, float(env["cam_dx"]), float(env["cam_dy"]), img_w, img_h, depth_map=depth_map
         )
 
         # 4. Per-Vehicle Physical Risk Evaluation (Ego-TTC + Accel + THW Tailgate + Brake Lights + Cut-In)
@@ -555,13 +629,24 @@ class ADASObjectEngine:
         max_oncoming_score = 0.0
         max_vuln_hazard = 0.0
         max_far_hazard = 0.0
+        max_cross_risk = 0.0
+        max_popout_risk = 0.0
+        max_chain_risk = 0.0
         n_braking_ahead = 0
+        n_chain_braking = 0
         max_abn_aspect = 0.0
         max_stall_hazard = 0.0
         rel_speeds: list[float] = []
 
         # Slow urban factor suppresses false alarms when crawling <16 km/h past buses/parked cars
         slow_urban_damp = 0.55 if ego_speed < 4.2 else (0.78 if ego_speed < 7.0 else 1.0)
+
+        # Pre-collect large nearby vehicles for Scenario 9 (Occlusion Pop-Out detection)
+        large_nearby: list[TrackObs] = [
+            self.tracks[tid].history[-1]
+            for tid in active_ids
+            if self.tracks[tid].cls_id in (2, 5, 7) and self.tracks[tid].history[-1].dist_m <= 24.0
+        ]
 
         for tid in active_ids:
             st = self.tracks[tid]
@@ -585,8 +670,8 @@ class ADASObjectEngine:
                 n_ego_corridor += 1
                 min_dist_ego = min(min_dist_ego, obs.dist_m)
 
-            # Detect rear brake-light flare on vehicles ahead within 45m
-            if obs.dist_m <= 45.0 and abs(rel_x_lane) <= 5.5 and st.cls_id in (2, 5, 7):
+            # Detect rear brake-light flare on vehicles ahead within 65m
+            if obs.dist_m <= 65.0 and abs(rel_x_lane) <= 6.0 and st.cls_id in (2, 5, 7):
                 cue, new_ema = detect_brake_light_cue(
                     frame_bgr, obs.x1, obs.y1, obs.x2, obs.y2, st.red_ema, night_score=night_s
                 )
@@ -597,6 +682,9 @@ class ADASObjectEngine:
 
             if st.brake_cue >= 0.45 and obs.dist_m <= 45.0:
                 n_braking_ahead += 1
+            if obs.dist_m >= 12.0 and obs.dist_m <= 65.0 and abs(rel_x_lane) <= 6.0:
+                if st.brake_cue >= 0.42 or st.ema_az < -2.0:
+                    n_chain_braking += 1
             if in_ego_lane:
                 max_brake_cue = max(max_brake_cue, st.brake_cue)
 
@@ -606,14 +694,40 @@ class ADASObjectEngine:
                 if asp_chg > 0.35 and obs.dist_m <= 65.0:
                     max_abn_aspect = max(max_abn_aspect, float(np.clip((asp_chg - 0.30) / 0.55, 0.0, 1.0)))
 
+            # Scenario 9: Occlusion Pop-Out (newly spawned pedestrian/motorbike appearing right next to a closer large vehicle!)
+            if (
+                st.hits <= 2
+                and info["vulnerable"]
+                and ego_speed >= 3.5
+                and obs.dist_m <= 16.0
+                and abs(rel_x_lane) <= 3.6
+            ):
+                near_occluder = any(
+                    (big is not obs)
+                    and (big.dist_m <= obs.dist_m + 4.0)
+                    and (min(abs(obs.x1 - big.x2), abs(big.x1 - obs.x2)) <= 85.0 or _box_iou((obs.x1, obs.y1, obs.x2, obs.y2), (big.x1, big.y1, big.x2, big.y2)) > 0.02)
+                    for big in large_nearby
+                )
+                if near_occluder:
+                    pop_r = float(np.clip(0.68 + 0.22 * (16.0 - obs.dist_m) / 14.0, 0.68, 0.90))
+                    max_popout_risk = max(max_popout_risk, pop_r)
+                    max_vuln_hazard = max(max_vuln_hazard, pop_r)
+                    per_track_risk[tid] = max(per_track_risk[tid], pop_r)
+                    per_track_tag[tid] = "KHUẤT LAO RA"
+                    per_track_reason[tid] = f"{label_vi} #{tid} lao ra từ điểm khuất sau xe lớn ({obs.dist_m:.0f}m)!"
+                    ego_reasons.append((pop_r, tid, per_track_reason[tid]))
+
             kin = st.kinematics()
             if kin is None:
                 continue
             kin_map[tid] = kin
             rel_speeds.append(min(40.0, abs(kin["vz_m"]) + abs(kin["vx_m"])))
 
-            # Verify consistent inward lateral motion over >= 3 hits (eliminates 1-frame box-width jitter!)
+            # World-ground longitudinal velocity: > +1.5 same-dir, ~0 stopped, < -2.0 oncoming!
             closing_v = -kin["vz_m"]
+            vz_world = kin["vz_m"] + ego_speed
+
+            # Verify consistent inward lateral motion over >= 3 hits (eliminates 1-frame box-width jitter!)
             hist_inward_v = 0.0
             if len(st.history) >= 3:
                 h_old = st.history[-3]
@@ -621,7 +735,8 @@ class ADASObjectEngine:
                 hist_vx = (obs.x_m - h_old.x_m) / h_dt
                 hist_inward_v = (-hist_vx if rel_x_lane > 0 else hist_vx)
             inward_vx = (-kin["vx_m"] if rel_x_lane > 0 else kin["vx_m"])
-            min_cutin_v = 0.85 if st.cls_id in (0, 1) else 1.25
+            # Ego-speed-scaled cut-in threshold: faster ego -> sharper cut-in detection!
+            min_cutin_v = 0.85 if st.cls_id in (0, 1) else (1.05 if ego_speed >= 7.0 else 1.30)
             pred_rel_x_12 = rel_x_lane + kin["vx_m"] * 1.2
             pred_inner_edge_12 = abs(pred_rel_x_12) - veh_half_w
 
@@ -630,7 +745,7 @@ class ADASObjectEngine:
                 (not in_ego_lane)
                 and (st.hits >= 3)
                 and (abs(rel_x_lane) <= 5.8)
-                and (pred_inner_edge_12 <= 0.80)
+                and (pred_inner_edge_12 <= 0.82)
                 and (inward_vx >= min_cutin_v)
                 and (hist_inward_v >= 0.45 * min_cutin_v)
             )
@@ -647,12 +762,12 @@ class ADASObjectEngine:
             )
             braking_ratio = d_stop_rel / max(obs.dist_m, 1.0)
 
-            risk_i = 0.0
-            reason_i = ""
-            tag_i = ""
+            risk_i = per_track_risk[tid]
+            reason_i = per_track_reason[tid]
+            tag_i = per_track_tag[tid]
             ttc_i: float | None = None
 
-            # 4A. Acceleration- & Speed-Aware Forward Collision (Ego-TTC)
+            # 4A. Scenarios 1, 3, 7: Rear-End / Hard Brake, Oncoming Head-On, and Stalled Vehicle on Fast Road
             if (in_ego_lane or entering_ego_lane) and st.hits >= 3 and obs.dist_m <= 55.0:
                 max_exp_rate = max(max_exp_rate, exp_rate)
                 max_closing_ego = max(max_closing_ego, closing_v)
@@ -677,32 +792,47 @@ class ADASObjectEngine:
                     brake_boost = 0.11 * st.brake_cue + (0.08 if kin["az_m"] < -2.5 else 0.0)
                     t_danger = 1.35 * weather_mult
                     t_caution = 2.55 * weather_mult
-                    # Creeping in slow traffic (< 12 km/h) with low closing speed -> cap to Caution, never red Danger
                     creep_cap = 0.58 if (ego_speed < 3.5 and closing_v < 2.8) else 0.96
                     if ttc_i <= t_danger and braking_ratio >= 0.55:
-                        risk_i = max(risk_i, min(creep_cap, float(np.clip(0.84 + brake_boost, 0.84, 0.96))))
-                        tag_i = "PHANH GẤP" if st.brake_cue >= 0.45 else "TTC NGUY HIỂM"
-                        reason_i = f"{label_vi} #{tid} lao sát / phanh gấp (TTC {ttc_i:.1f}s, {closing_v*3.6:.0f} km/h)"
+                        r_d = min(creep_cap, float(np.clip(0.84 + brake_boost, 0.84, 0.96)))
+                        if r_d > risk_i:
+                            risk_i = r_d
+                            tag_i = "PHANH GẤP" if st.brake_cue >= 0.45 else "TTC NGUY HIỂM"
+                            reason_i = f"{label_vi} #{tid} lao sát / phanh gấp (TTC {ttc_i:.1f}s, {closing_v*3.6:.0f} km/h)"
                     elif ttc_i <= t_caution:
-                        r_mid = 0.46 + 0.34 * (t_caution - ttc_i) / max(t_caution - t_danger, 0.3) + brake_boost
-                        risk_i = max(risk_i, min(creep_cap, float(np.clip(r_mid, 0.46, 0.84))))
-                        tag_i = "PHANH" if st.brake_cue >= 0.45 else "THU HẸP"
-                        reason_i = f"{label_vi} #{tid} giảm tốc nhanh (TTC {ttc_i:.1f}s, {obs.dist_m:.0f}m)"
+                        r_mid = min(creep_cap, float(np.clip(0.46 + 0.34 * (t_caution - ttc_i) / max(t_caution - t_danger, 0.3) + brake_boost, 0.46, 0.84)))
+                        if r_mid > risk_i:
+                            risk_i = r_mid
+                            tag_i = "PHANH" if st.brake_cue >= 0.45 else "THU HẸP"
+                            reason_i = f"{label_vi} #{tid} giảm tốc nhanh (TTC {ttc_i:.1f}s, {obs.dist_m:.0f}m)"
 
-                # Oncoming wrong-way vehicle strictly inside ego corridor (extreme closing speed)
-                if in_ego_lane and closing_v > 14.0 and exp_rate > 0.25 and obs.dist_m <= 50.0:
-                    onc = float(np.clip((closing_v - 12.0) / 14.0, 0.4, 1.0))
+                # Scenario 3: Oncoming head-on vehicle (world-ground velocity negative toward us!)
+                if in_ego_lane and vz_world < -2.2 and closing_v >= 10.0 and obs.dist_m <= 55.0:
+                    onc = float(np.clip((closing_v - 8.0) / 14.0, 0.50, 1.0))
                     max_oncoming_score = max(max_oncoming_score, onc)
-                    risk_i = max(risk_i, 0.92)
-                    tag_i = "NGƯỢC CHIỀU"
-                    reason_i = f"{label_vi} #{tid} đi ngược chiều / lao thẳng ({obs.dist_m:.0f}m)!"
+                    if 0.92 > risk_i:
+                        risk_i = 0.92
+                        tag_i = "NGƯỢC CHIỀU"
+                        reason_i = f"{label_vi} #{tid} đi ngược chiều lao thẳng ({obs.dist_m:.0f}m, {closing_v*3.6:.0f} km/h)!"
 
-                # Stalled car on fast highway ahead
-                if in_ego_lane and ego_speed >= 14.0 and closing_v >= 0.75 * ego_speed and obs.dist_m <= 45.0:
-                    max_stall_hazard = max(max_stall_hazard, 0.85)
+                # Scenario 7: Stalled / Stopped Vehicle on Fast Road (>= 35 km/h)
+                if (
+                    in_ego_lane
+                    and st.hits >= 4
+                    and ego_speed >= 9.7
+                    and abs(vz_world) <= 2.0
+                    and closing_v >= 0.65 * ego_speed
+                    and obs.dist_m <= 42.0
+                    and (braking_ratio >= 0.65 or obs.dist_m <= 26.0)
+                ):
+                    stall_r = float(np.clip(0.60 + 0.32 * min(1.0, braking_ratio), 0.60, 0.92))
+                    max_stall_hazard = max(max_stall_hazard, stall_r)
+                    if stall_r > risk_i:
+                        risk_i = stall_r
+                        tag_i = "XE DỪNG ĐỘT NGỘT"
+                        reason_i = f"{label_vi} #{tid} dừng chết trên đường nhanh ({obs.dist_m:.0f}m @ ~{env['ego_kmh']:.0f}km/h)!"
 
-            # 4B. Speed- & Braking-Aware Tailgating (THW = dist / ego_speed)
-            # Only caution at steady same-speed; escalate to Danger only if closing, braking, or ultra-short THW at highway speed
+            # 4B. Scenario 2: Speed- & Braking-Aware Tailgating (THW = dist / ego_speed)
             if in_ego_lane and st.hits >= 4 and obs.dist_m <= 36.0 and ego_speed >= 9.0 and kin["vz_m"] <= 0.8:
                 thw_s = obs.dist_m / max(ego_speed, 1.0)
                 per_track_thw[tid] = thw_s
@@ -736,16 +866,17 @@ class ADASObjectEngine:
                     tag_i = "QUÁ SÁT"
                     reason_i = f"{label_vi} #{tid} quá sát & đang lao tới ({obs.dist_m:.1f}m, {closing_v*3.6:.0f} km/h)"
 
-            # 4D. Sudden Lateral Cut-In / Pedestrian & Motorbike Crossing Into Ego Path
-            can_conflict_long = (closing_v >= -1.2) or (obs.dist_m <= 13.0) or bool(info["vulnerable"])
+            # 4D. Scenarios 5 & 6: Ego-Speed-Scaled Sudden Cut-In / Vulnerable Road User Crossing
+            can_conflict_long = (closing_v >= -1.2) or (obs.dist_m <= 14.0) or bool(info["vulnerable"]) or (ego_speed >= 9.0 and obs.dist_m <= 24.0)
             moving_hazard = (ego_speed >= 2.5) or (closing_v >= 1.5) or bool(info["vulnerable"])
-            if entering_ego_lane and obs.dist_m <= 28.0 and can_conflict_long and moving_hazard:
+            if entering_ego_lane and obs.dist_m <= 30.0 and can_conflict_long and moving_hazard:
                 lat_gap_ego = max(0.2, inner_edge_x - 0.72)
                 lat_ttc = lat_gap_ego / max(inward_vx, 0.5)
-                if lat_ttc <= 1.8:
+                if lat_ttc <= 2.0:
                     vuln_bonus = 0.14 if info["vulnerable"] else 0.0
+                    ego_speed_boost = min(0.16, max(0.0, (ego_speed - 6.0) * 0.015))
                     speed_scale = 1.0 if (ego_speed >= 4.5 or closing_v >= 1.5 or info["vulnerable"]) else 0.80
-                    cut_r = float(np.clip((0.54 + 0.34 * (1.8 - lat_ttc) / 1.8 + vuln_bonus) * speed_scale, 0.48, 0.94))
+                    cut_r = float(np.clip((0.54 + 0.32 * (2.0 - lat_ttc) / 2.0 + vuln_bonus + ego_speed_boost) * speed_scale, 0.48, 0.95))
                     max_cutin_score = max(max_cutin_score, cut_r)
                     if info["vulnerable"]:
                         max_vuln_hazard = max(max_vuln_hazard, cut_r)
@@ -760,6 +891,52 @@ class ADASObjectEngine:
                             else f"{label_vi} #{tid} sang làn tạt đầu gấp ({obs.dist_m:.0f}m, ~{lat_ttc:.1f}s)"
                         )
 
+            # 4E. Scenario 4: Cross-Traffic / T-Bone Intersection (3D BEV simultaneous intersection!)
+            # Checks if a vehicle coming from LEFT or RIGHT will occupy the same 3D (X, Z) point at the exact same t*
+            if (
+                (not in_ego_lane)
+                and st.hits >= 3
+                and (1.5 <= abs(rel_x_lane) <= 22.0)
+                and (obs.dist_m <= 38.0)
+                and (inward_vx >= 2.2)
+                and (hist_inward_v >= 1.1)
+            ):
+                t_cross = max(0.05, (abs(rel_x_lane) - veh_half_w) / max(inward_vx, 0.5))
+                if t_cross <= 2.4:
+                    # Relative longitudinal gap at exact time t_cross (0 = T-bone hit on ego!)
+                    z_at_cross = obs.dist_m + kin["vz_m"] * t_cross
+                    half_len_obj = 0.5 * float(info["length_m"])
+                    if -3.8 <= z_at_cross <= (half_len_obj + 4.5):
+                        cross_r = float(np.clip(0.58 + 0.36 * (2.4 - t_cross) / 2.4, 0.58, 0.95))
+                        max_cross_risk = max(max_cross_risk, cross_r)
+                        max_cutin_score = max(max_cutin_score, cross_r)
+                        risk_i = max(risk_i, cross_r)
+                        ttc_i = min(ttc_i, t_cross) if ttc_i is not None else t_cross
+                        per_track_ttc[tid] = ttc_i
+                        side_vi = "bên phải" if rel_x_lane > 0 else "bên trái"
+                        tag_i = "CẮT NGANG NGÃ TƯ"
+                        reason_i = f"{label_vi} #{tid} từ {side_vi} lao ngang ngã tư — nguy cơ đâm hông (~{t_cross:.1f}s)!"
+
+            # 4F. Scenario 10: Backing-Out Vehicle from roadside/curb into our lane
+            if (
+                (not in_ego_lane)
+                and (not entering_ego_lane)
+                and st.hits >= 4
+                and st.cls_id in (2, 5, 7)
+                and (1.5 <= abs(rel_x_lane) <= 5.2)
+                and (obs.dist_m <= 18.0)
+                and (inward_vx >= 0.85)
+                and (hist_inward_v >= 0.55)
+                and (closing_v >= 0.4)
+                and (ego_speed >= 2.8)
+            ):
+                back_r = float(np.clip(0.54 + 0.30 * (18.0 - obs.dist_m) / 16.0, 0.54, 0.84))
+                max_cutin_score = max(max_cutin_score, back_r)
+                if back_r > risk_i:
+                    risk_i = back_r
+                    tag_i = "XE LÙI RA LÀN"
+                    reason_i = f"{label_vi} #{tid} từ lề đường lùi/tiến ra làn ({obs.dist_m:.0f}m)"
+
             if st.far_scan and risk_i > 0:
                 max_far_hazard = max(max_far_hazard, risk_i)
 
@@ -768,6 +945,26 @@ class ADASObjectEngine:
                 per_track_reason[tid] = reason_i
                 per_track_tag[tid] = tag_i
                 ego_reasons.append((risk_i, tid, reason_i))
+
+        # Scenario 11: Chain-Reaction Braking Ahead (>= 2 cars braking simultaneously at highway speed)
+        if n_chain_braking >= 2 and ego_speed >= 12.0:
+            max_chain_risk = float(np.clip(0.56 + 0.08 * min(3, n_chain_braking - 1), 0.56, 0.70))
+            ego_reasons.append((max_chain_risk, -1, f"PHANH DÂY CHUYỀN: {n_chain_braking} xe phía trước đồng loạt phanh gấp!"))
+
+        # Scenario 12: Unknown 3D Depth Obstacle (non-YOLO wreck/barrier/debris protruding in ego lane)
+        unknown_obs: dict[str, Any] = {"risk": 0.0, "dist_m": None, "closing_mps": 0.0, "bbox": None}
+        if depth_map is not None and getattr(self, "depth_3d", None) is not None:
+            unknown_obs = self.depth_3d.detect_unknown_3d_obstacle(
+                depth_map, det_boxes, img_w, img_h, dt, ego_speed, ego_yaw
+            )
+            if unknown_obs["risk"] > 0:
+                ego_reasons.append(
+                    (
+                        float(unknown_obs["risk"]),
+                        -2,
+                        f"VẬT CẢN 3D PHÍA TRƯỚC ({unknown_obs['dist_m']:.1f}m, {unknown_obs['closing_mps']*3.6:.0f} km/h)!",
+                    )
+                )
 
         # 5. 3D Road-Plane + 2D Camera-Compensated V2V Pairwise Collision Prediction
         # Strictly gates out big vehicles driving peacefully in two separate parallel lanes!
@@ -801,11 +998,17 @@ class ADASObjectEngine:
                     continue
                 info_b = ROAD_CLASSES.get(st_b.cls_id, ROAD_CLASSES[2])
 
-                # 5A. 3D Road-Plane Depth & Parallel-Lane Separation Gate (kills big-box 2D false overlaps!)
+                # 5A. 3D Road-Plane Depth, World-Speed & Parallel-Lane Separation Gate
+                # Kills both big-box 2D false overlaps AND occluded parked/red-light cars!
+                spd_world_a = math.hypot(kin_a["vx_m"], kin_a["vz_m"] + ego_speed)
+                spd_world_b = math.hypot(kin_b["vx_m"], kin_b["vz_m"] + ego_speed)
+                if max(spd_world_a, spd_world_b) < 2.8:
+                    continue  # Both vehicles are stationary/creeping (< 10 km/h) -> impossible V2V crash!
+
                 dz_m = obs_b.dist_m - obs_a.dist_m
                 dx_m = obs_b.x_m - obs_a.x_m
                 min_dist_pair = min(obs_a.dist_m, obs_b.dist_m)
-                max_depth_sep = max(8.0, 0.26 * min_dist_pair)
+                max_depth_sep = max(6.5, 0.24 * min_dist_pair) if depth_map is not None else max(8.0, 0.26 * min_dist_pair)
                 if abs(dz_m) > max_depth_sep:
                     continue
 
@@ -1035,38 +1238,104 @@ class ADASObjectEngine:
         self.ema_v2v = max(max_v2v_risk, 0.72 * max_v2v_risk + 0.28 * self.ema_v2v) if max_v2v_risk > self.ema_v2v else (0.42 * max_v2v_risk + 0.58 * self.ema_v2v)
         self.ema_deep = 0.58 * raw_deep + 0.42 * self.ema_deep
 
-        # Calibrated Final Risk Fusion:
-        # When Level 2 trained AI is loaded, it acts as the smart false-alarm-aware brain,
-        # while extreme physical hazards (TTC < 1.3s, severe V2V >= 0.80, oncoming, tailgate) retain guardrail priority!
+        # Calibrated Final Risk Fusion + Lock 2 (Unified Kinetic Energy Gate) + Lock 4 (Wiper/Glare Spike Guard)
         if risk_ai_v2 is not None:
             hard_phys = max(
-                self.ema_ego if (min_ttc_ego <= 1.45 or max_oncoming_score >= 0.5 or max_cutin_score >= 0.72) else self.ema_ego * 0.72,
+                self.ema_ego
+                if (
+                    min_ttc_ego <= 1.45
+                    or max_oncoming_score >= 0.5
+                    or max_cutin_score >= 0.72
+                    or max_cross_risk >= 0.65
+                    or max_popout_risk >= 0.68
+                    or max_stall_hazard >= 0.72
+                    or float(unknown_obs["risk"]) >= 0.65
+                )
+                else self.ema_ego * 0.72,
                 self.ema_v2v if max_v2v_risk >= 0.76 else self.ema_v2v * 0.75,
                 max_thw_hazard if max_thw_hazard >= 0.76 else max_thw_hazard * 0.78,
+                max_chain_risk,
             )
             risk_total = float(np.clip(max(risk_ai_v2, hard_phys), 0.0, 0.99))
             deep_display = risk_ai_v2
         else:
             weighted_deep = 0.82 * self.ema_deep if enable_deep_fusion else 0.0
-            risk_total = float(np.clip(max(self.ema_ego, self.ema_v2v, weighted_deep), 0.0, 0.99))
+            risk_total = float(np.clip(max(self.ema_ego, self.ema_v2v, weighted_deep, max_chain_risk), 0.0, 0.99))
             deep_display = float(self.ema_deep)
+
+        # Lock 2: Unified Kinetic Energy Gate (kills parking lot / red-light / slow-crowd FPs across BOTH AI & Physics!)
+        # If ego is slow/stopped (< 12 km/h) AND nothing fast is charging toward us -> physically zero collision energy!
+        is_ego_slow = ego_speed < 3.4
+        has_fast_threat = (
+            (max_closing_ego >= 4.2)
+            or (max_exp_rate >= 0.26 and max_closing_ego >= 2.8)
+            or (max_oncoming_score >= 0.5)
+            or (max_cross_risk >= 0.65)
+            or (max_v2v_risk >= 0.68)
+            or (max_popout_risk >= 0.68)
+            or (float(unknown_obs["risk"]) >= 0.70)
+        )
+        kinetic_locked = False
+        if is_ego_slow and (not has_fast_threat):
+            kinetic_locked = True
+            risk_total = min(risk_total, 0.34)
+            deep_display = min(deep_display, 0.34)
+            self.ema_ego = min(self.ema_ego, 0.34)
+            self.ema_v2v = min(self.ema_v2v, 0.34)
+
+        # Lock 4: Wiper / Glare 1-Frame Glitch Freeze + 2-Frame Consistency before red alarm
+        if frame_glitch and (min_dist_ego >= 6.0):
+            risk_total = min(risk_total, self.prev_risk_total * 0.92)
+        self.prev_risk_total = risk_total
+
+        imminent_emg = (
+            (min_ttc_ego <= 0.95 and max_closing_ego >= 4.0)
+            or (min_dist_ego < 6.0 and max_closing_ego >= 3.0)
+            or (max_popout_risk >= 0.72)
+            or (max_oncoming_score >= 0.70)
+            or (max_cross_risk >= 0.82)
+        )
+        if risk_total >= danger_threshold:
+            self.danger_streak += 1
+        else:
+            self.danger_streak = 0
+
+        if risk_total >= danger_threshold and (self.danger_streak >= 2 or imminent_emg):
+            level = 2
+        elif risk_total >= caution_threshold:
+            level = 1
+        else:
+            level = 0
 
         # Primary human-readable warning reason & active hazard tags
         hazard_tags: list[str] = []
         if max_oncoming_score >= 0.5:
             hazard_tags.append("NGƯỢC CHIỀU")
-        if max_cutin_score >= 0.52:
+        if max_cross_risk >= 0.55:
+            hazard_tags.append("NGÃ TƯ")
+        if max_popout_risk >= 0.65:
+            hazard_tags.append("KHUẤT LAO RA")
+        if max_cutin_score >= 0.52 and max_cross_risk < 0.55:
             hazard_tags.append("CẮT LÀN")
+        if max_stall_hazard >= 0.58:
+            hazard_tags.append("XE DỪNG ĐỘT NGỘT")
         if max_thw_hazard >= 0.48:
             hazard_tags.append("BÁM ĐUÔI SÁT")
-        if max_brake_cue >= 0.45 or cluster_brake >= 0.5:
+        if max_chain_risk >= 0.55:
+            hazard_tags.append("PHANH DÂY CHUYỀN")
+        elif max_brake_cue >= 0.45 or cluster_brake >= 0.5:
             hazard_tags.append("PHANH GẤP")
+        if float(unknown_obs["risk"]) >= 0.55:
+            hazard_tags.append("VẬT CẢN 3D")
         if max_v2v_risk >= 0.50:
             hazard_tags.append("VA CHẠM PHÍA TRƯỚC")
 
         primary_source = "safe"
-        primary_reason = f"{env['time_tag']} · {env['road_tag']} (~{env['ego_kmh']:.0f} km/h) — Khoảng cách an toàn"
-        if risk_total >= caution_threshold:
+        if kinetic_locked:
+            primary_reason = f"{env['time_tag']} · Di chuyển chậm (~{env['ego_kmh']:.0f} km/h) — An toàn (Khóa động năng)"
+        else:
+            primary_reason = f"{env['time_tag']} · {env['road_tag']} (~{env['ego_kmh']:.0f} km/h) — Khoảng cách an toàn"
+        if level >= 1:
             if self.ema_v2v >= self.ema_ego and self.ema_v2v >= deep_display and v2v_alerts:
                 primary_source = "v2v"
                 primary_reason = f"CẢNH BÁO 2 XE PHÍA TRƯỚC: {v2v_alerts[0]['reason']}"
@@ -1082,16 +1351,16 @@ class ADASObjectEngine:
                 primary_source = "deep_tsm"
                 primary_reason = f"Cảnh báo ngữ cảnh toàn cảnh (Causal TSM: {deep_display*100:.0f}%)"
 
-        level = 2 if risk_total >= danger_threshold else (1 if risk_total >= caution_threshold else 0)
-
         # Serialize tracked objects with Kalman-smoothed boxes & curved 1.2s trajectories
         tracks_out = []
         for tid in active_ids:
             st = self.tracks[tid]
             obs = st.history[-1]
             info = ROAD_CLASSES.get(st.cls_id, ROAD_CLASSES[2])
-            r_val = per_track_risk[tid]
+            r_val = min(per_track_risk[tid], 0.30) if kinetic_locked else per_track_risk[tid]
             st.ema_risk = max(r_val, 0.62 * r_val + 0.38 * st.ema_risk) if r_val > st.ema_risk else (0.38 * r_val + 0.62 * st.ema_risk)
+            if kinetic_locked:
+                st.ema_risk = min(st.ema_risk, 0.30)
 
             status = "danger" if st.ema_risk >= danger_threshold else ("caution" if st.ema_risk >= caution_threshold else "safe")
             trail = [[round(o.cx / img_w, 4), round(o.y2 / img_h, 4)] for o in list(st.history)[-10:]]
@@ -1142,13 +1411,21 @@ class ADASObjectEngine:
                 }
             )
 
+        depth_b64: str | None = None
+        if show_depth and depth_map is not None and getattr(self, "depth_3d", None) is not None:
+            depth_b64 = self.depth_3d.encode_depth_overlay_b64(depth_map)
+
         latency_ms = (time.perf_counter() - t0) * 1000.0
         payload: dict[str, Any] = {
             "type": "adas_frame",
             "t": round(t_sec, 3),
             "latency_ms": round(latency_ms, 1),
             "device": self.device_str,
-            "engine_version": "v2_learned_fusion" if self.fusion_net is not None else "v2_physics_tsm",
+            "engine_version": "v2_depth3d_fusion" if (self.fusion_net is not None and depth_map is not None) else ("v2_learned_fusion" if self.fusion_net is not None else "v2_physics_tsm"),
+            "depth_3d_active": depth_map is not None,
+            "kinetic_locked": kinetic_locked,
+            "depth_b64": depth_b64,
+            "unknown_obstacle": unknown_obs if unknown_obs["risk"] > 0 else None,
             "n_vehicles": len(tracks_out),
             "level": level,
             "risk_total": round(risk_total, 4),

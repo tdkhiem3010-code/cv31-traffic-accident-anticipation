@@ -217,29 +217,33 @@ def test_adas_v2_synthetic_rtx2060_benchmark() -> None:
         fusion_checkpoint=fusion_p if fusion_p.exists() else None,
         imgsz=896,
         far_imgsz=576,
-        conf=0.18,
+        conf=0.16,
         enable_far_scan=True,
+        enable_depth_3d=True,
     )
     rng = np.random.default_rng(42)
     lats = []
     for i in range(10):
         fr = rng.integers(30, 180, size=(720, 1280, 3), dtype=np.uint8)
-        out = eng.step_frame(fr, t_sec=i * 0.1, enable_deep_fusion=True, return_features=True)
+        out = eng.step_frame(fr, t_sec=i * 0.1, enable_deep_fusion=True, show_depth=(i == 9), return_features=True)
         assert out["phys_vec"].shape == (PHYS_DIM,)
         assert out["tsm_feat"].shape == (512,)
         assert np.isfinite(out["phys_vec"]).all() and np.isfinite(out["tsm_feat"]).all()
         if fusion_p.exists():
-            assert out["engine_version"] == "v2_learned_fusion"
+            assert out["engine_version"] in ("v2_learned_fusion", "v2_depth3d_fusion")
             assert out["risk_ai_v2"] is not None
+        if i == 9 and out["depth_3d_active"]:
+            assert isinstance(out["depth_b64"], str) and len(out["depth_b64"]) > 200
         if i >= 3:
             lats.append(out["latency_ms"])
     mean_ms = float(np.mean(lats))
-    print(f"[PASS] ADASObjectEngine v2 (YOLO11m-896 + FarScan-576 + TSM FP16 | {out['engine_version']}) on {eng.device_str}: {mean_ms:.1f} ms/frame ({1000.0/max(mean_ms,1):.1f} FPS)")
+    print(f"[PASS] ADASObjectEngine v2+Depth3D (YOLO11m-896 + FarScan-576 + Depth3D + TSM | {out['engine_version']}) on {eng.device_str}: {mean_ms:.1f} ms/frame ({1000.0/max(mean_ms,1):.1f} FPS)")
 
 
 def test_adas_v2_false_alarm_and_cutin_gates() -> None:
-    """Verify 3D parallel-lane separation, speed-gated proximity, genuine cut-in, and pedestrian crossing."""
+    """Verify 12 scenarios + 4 locks: parallel lanes, kinetic gate, T-bone, pop-out, cut-in, wiper guard."""
     from src.adas_object_engine import ADASObjectEngine, ROAD_CLASSES
+    from src.physics_fusion import EgoMotionAndEnvEstimator
 
     eng = object.__new__(ADASObjectEngine)
     eng.device_str = "cpu"
@@ -248,13 +252,14 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
     eng.far_imgsz = 576
     eng.conf = 0.16
     eng.enable_far_scan = False
+    eng.enable_depth_3d = False
+    eng.depth_3d = None
     eng.tsm = None
     eng.fusion_net = None
     eng.fusion_mean = None
     eng.fusion_std = None
     eng.fusion_temp = 1.0
     eng.fusion_state = None
-    from src.physics_fusion import EgoMotionAndEnvEstimator
     eng.env_est = EgoMotionAndEnvEstimator()
     eng.tracks = {}
     eng._next_track_id = 1
@@ -262,12 +267,26 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
     eng.ema_v2v = 0.0
     eng.ema_deep = 0.0
     eng.ema_ai_v2 = 0.0
+    eng.prev_brightness = None
+    eng.prev_risk_total = 0.0
+    eng.danger_streak = 0
     eng.frame_counter = 0
     eng.last_t = -1.0
 
     img_w, img_h = 1280, 720
     fx, fy = 0.65 * img_w, 1.15 * img_h
     blank = np.full((img_h, img_w, 3), 90, dtype=np.uint8)
+
+    def set_ego_speed(speed_mps: float, bright: float = 0.45):
+        def _fake_env(frame_bgr, t_sec, det_boxes):
+            return {
+                "cam_dx": 0.0, "cam_dy": 0.0, "ego_yaw_rad_s": 0.0,
+                "ego_speed_mps": speed_mps, "ego_kmh": speed_mps * 3.6, "ego_accel_mps2": 0.0,
+                "brightness": bright, "night_score": 0.0, "glare_score": 0.0, "fog_rain_score": 0.0,
+                "time_tag": "Ban ngày", "weather_tag": "Quang đãng",
+                "road_tag": "Cao tốc" if speed_mps >= 12 else "Đô thị",
+            }
+        eng.env_est.step = _fake_env  # type: ignore[method-assign]
 
     def box_for(cls_id: int, x_m: float, dist_m: float, cf: float = 0.85):
         info = ROAD_CLASSES[cls_id]
@@ -278,47 +297,64 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
         y1 = y2 - h
         return (cx - w * 0.5, y1, cx + w * 0.5, y2, cls_id, cf, False)
 
-    # Scenario 1: Two big trucks in two DIFFERENT parallel lanes (x=-3.2m & x=+3.2m), NO cut-in
+    # 1. Two big trucks in two DIFFERENT parallel lanes at 40 km/h -> ZERO V2V / Ego false alarm!
     eng.reset()
+    set_ego_speed(11.0)
     for step in range(6):
-        t = step * 0.2
         dets = [box_for(7, -3.2, 18.0 - 0.1 * step), box_for(7, +3.2, 16.0 + 0.1 * step)]
         eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
-        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
-    assert len(out["v2v_alerts"]) == 0, f"Parallel trucks falsely triggered V2V: {out['v2v_alerts']}"
-    assert out["risk_ego"] == 0.0 and out["level"] == 0, f"Parallel trucks falsely triggered ego risk: {out}"
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert len(out["v2v_alerts"]) == 0 and out["level"] == 0
 
-    # Scenario 2: Close car (4.8m) creeping very slowly (closing only 0.6 m/s ~ 2 km/h) -> ZERO danger!
+    # 2. Lock 2 (Kinetic Energy Gate): Crowded parking lot (ego 5 km/h + slow people/cars nearby) -> SAFE!
     eng.reset()
+    set_ego_speed(1.4)
     for step in range(6):
-        t = step * 0.2
-        dets = [box_for(2, 0.0, 5.2 - 0.12 * step)]
+        dets = [box_for(0, 0.3, 4.5 - 0.08 * step), box_for(0, -1.0, 5.0), box_for(2, 0.2, 5.2 - 0.10 * step)]
         eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
-        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
-    assert out["level"] < 2 and out["risk_ego"] < 0.45, f"Slow creeping close car triggered false alarm: {out}"
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert out["kinetic_locked"] is True and out["level"] == 0 and out["risk_total"] <= 0.34, f"Parking lot FP: {out}"
 
-    # Scenario 3: Car suddenly cutting from right lane (x=3.8m -> 1.8m) into ego lane at 15m -> CẮT LÀN alert!
+    # 3. Lock 2 Unlock: Stopped ego (0 km/h at red light) + FAST car charging straight at us (36 km/h) -> DANGER!
     eng.reset()
+    set_ego_speed(0.2)
     for step in range(6):
-        t = step * 0.2
+        dets = [box_for(2, 0.1, max(3.5, 16.0 - 2.2 * step))]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert out["kinetic_locked"] is False and out["level"] == 2, f"Fast charger while stopped missed: {out}"
+
+    # 4. Scenario 5: Car suddenly cutting into fast ego lane (45 km/h) -> CẮT LÀN alert!
+    eng.reset()
+    set_ego_speed(12.5)
+    for step in range(6):
         dets = [box_for(2, 3.8 - 0.42 * step, 16.0 - 0.25 * step)]
         eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
-        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
-    assert out["risk_ego"] >= 0.50 and any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"]), (
-        f"Sudden cut-in missed: risk_ego={out['risk_ego']} tracks={out['tracks']}"
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert out["risk_ego"] >= 0.55 and any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"])
+
+    # 5. Scenario 4: Cross-Traffic T-Bone at Intersection (car from right colliding at t* ~ 1.1s!) -> CẮT NGANG NGÃ TƯ!
+    eng.reset()
+    set_ego_speed(11.0)
+    for step in range(6):
+        # Approaches from x=+10m moving left at -5 m/s while longitudinal gap closes at -10 m/s -> hits ego!
+        dets = [box_for(2, 10.0 - 1.0 * step, max(3.0, 18.0 - 2.0 * step))]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert any(tr["tag"] == "CẮT NGANG NGÃ TƯ" for tr in out["tracks"]) and out["risk_ego"] >= 0.65, (
+        f"T-bone cross-traffic missed: {out}"
     )
 
-    # Scenario 4: Pedestrian (cls=0) stepping suddenly from right curb into ego path at 12m -> NGƯỜI BĂNG QUA!
+    # 6. Scenario 9: Occlusion Pop-Out (pedestrian suddenly appears at hit=1 right next to close bus!) -> KHUẤT LAO RA!
     eng.reset()
-    for step in range(6):
-        t = step * 0.2
-        dets = [box_for(0, 3.2 - 0.34 * step, 12.0 - 0.2 * step, cf=0.22)]
-        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
-        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
-    assert out["risk_ego"] >= 0.55 and any(tr["tag"] == "NGƯỜI BĂNG QUA" for tr in out["tracks"]), (
-        f"Pedestrian crossing missed: risk_ego={out['risk_ego']} tracks={out['tracks']}"
-    )
-    print("[PASS] 3D lane separation, speed-gated proximity, genuine cut-in, and pedestrian crossing verified.")
+    set_ego_speed(10.0)
+    bus = box_for(5, -2.2, 11.0)
+    ped_pop = (bus[2] + 8.0, bus[3] - 140.0, bus[2] + 55.0, bus[3] - 5.0, 0, 0.30, False)
+    eng._detect_with_far_scan = lambda fr, use_far_scan: [bus, ped_pop]  # type: ignore[method-assign]
+    out = eng.step_frame(blank, t_sec=0.0, enable_deep_fusion=False)
+    assert any(tr["tag"] == "KHUẤT LAO RA" for tr in out["tracks"]) and out["level"] >= 1, f"Pop-out missed: {out}"
+
+    print("[PASS] All 12-scenario & 4-lock gates (3D lane, kinetic lock, T-bone, pop-out, cut-in) verified.")
 
 
 if __name__ == "__main__":

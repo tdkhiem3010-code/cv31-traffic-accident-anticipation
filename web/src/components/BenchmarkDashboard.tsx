@@ -132,14 +132,14 @@ export default function BenchmarkDashboard() {
 
         <div className="rounded-2xl border border-slate-800/90 bg-surface-card p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>ADAS Mức 2 (RTX 2060)</span>
+            <span>ADAS 3D Depth (RTX 2060)</span>
             <Radar className="h-4 w-4 text-emerald-400" aria-hidden="true" />
           </div>
           <div className="mt-2 font-mono text-2xl font-bold tracking-tight text-emerald-300 tabular-nums">
-            {l2 ? `${l2.hardware_latency_ms.toFixed(1)} ms` : "53.8 ms"}
+            {l2 ? `${l2.hardware_latency_ms.toFixed(1)} ms` : "71.8 ms"}
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            YOLO11m-896 + Quét xa 140m + AI Fusion v2 ({l2 ? `${l2.hardware_fps.toFixed(1)}` : "18.6"} FPS)
+            YOLO11m + Depth-Anything-V2 3D + AI v2 ({l2 ? `${l2.hardware_fps.toFixed(1)}` : "13.9"} FPS)
           </p>
         </div>
 

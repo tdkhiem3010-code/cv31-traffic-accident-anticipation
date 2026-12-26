@@ -72,6 +72,7 @@ def _get_adas_engine() -> ADASObjectEngine:
             far_imgsz=576,
             conf=0.16,
             enable_far_scan=True,
+            enable_depth_3d=True,
         )
     return _adas_engine
 
@@ -85,6 +86,7 @@ async def adas_object_ws(ws: WebSocket):
     cfg = {
         "deep_fusion": True,
         "far_scan": True,
+        "show_depth": False,
         "caution_threshold": 0.45,
         "danger_threshold": 0.72,
     }
@@ -102,7 +104,7 @@ async def adas_object_ws(ws: WebSocket):
                     adas.reset()
                     await ws.send_json({"type": "ack", "event": "reset"})
                 elif mtype == "config":
-                    for k in ("deep_fusion", "far_scan", "caution_threshold", "danger_threshold"):
+                    for k in ("deep_fusion", "far_scan", "show_depth", "caution_threshold", "danger_threshold"):
                         if k in data:
                             cfg[k] = data[k]
                     await ws.send_json({"type": "ack", "event": "config", "config": cfg})
@@ -122,6 +124,7 @@ async def adas_object_ws(ws: WebSocket):
                     t_sec=t_sec,
                     enable_deep_fusion=bool(cfg["deep_fusion"]),
                     enable_far_scan=bool(cfg["far_scan"]),
+                    show_depth=bool(cfg["show_depth"]),
                     caution_threshold=float(cfg["caution_threshold"]),
                     danger_threshold=float(cfg["danger_threshold"]),
                 )

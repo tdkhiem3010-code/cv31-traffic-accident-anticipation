@@ -106,12 +106,13 @@ class ConstantAccelKalmanBox:
         self.x[0] += cam_dx
         self.x[1] += cam_dy
 
-        # Process noise scaled by dt
-        q_pos = 18.0 * dt
-        q_vel = 160.0 * dt
-        q_acc = 420.0 * dt
-        q_sz = 12.0 * dt
-        q_sv = 90.0 * dt
+        # Scale-adaptive process noise so close fast-looming cars lock with zero lag while distant cars stay smooth
+        sz_ref = max(28.0, float(max(self.x[6], self.x[7])))
+        q_pos = max(18.0, (0.06 * sz_ref) ** 2) * dt
+        q_vel = max(160.0, (0.55 * sz_ref) ** 2) * dt
+        q_acc = max(420.0, (1.10 * sz_ref) ** 2) * dt
+        q_sz = max(20.0, (0.09 * sz_ref) ** 2) * dt
+        q_sv = max(140.0, (0.65 * sz_ref) ** 2) * dt
         Q = np.diag([q_pos, q_pos, q_vel, q_vel, q_acc, q_acc, q_sz, q_sz, q_sv, q_sv])
         self.P = F @ self.P @ F.T + Q
 

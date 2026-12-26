@@ -13,6 +13,7 @@ import {
   Cpu,
   FileVideo,
   Gauge,
+  Layers,
   Moon,
   Play,
   RotateCcw,
@@ -69,12 +70,23 @@ interface EnvTelemetry {
   fog_rain_score: number;
 }
 
+interface UnknownObstacle {
+  risk: number;
+  dist_m: number | null;
+  closing_mps: number;
+  bbox: [number, number, number, number] | null;
+}
+
 interface ADASFramePayload {
   type: "adas_frame";
   t: number;
   latency_ms: number;
   device: string;
   engine_version?: string;
+  depth_3d_active?: boolean;
+  kinetic_locked?: boolean;
+  depth_b64?: string | null;
+  unknown_obstacle?: UnknownObstacle | null;
   n_vehicles: number;
   level: 0 | 1 | 2;
   risk_total: number;
@@ -149,7 +161,8 @@ function drawADASHud(
   video: HTMLVideoElement,
   frame: ADASFramePayload | null,
   showCorridor: boolean,
-  showTrails: boolean
+  showTrails: boolean,
+  depthImg: HTMLImageElement | null = null
 ) {
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -168,6 +181,60 @@ function drawADASHud(
   const { offX, offY, drawW, drawH } = getContainedVideoRect(video, cw, ch);
   const px = (nx: number) => offX + nx * drawW;
   const py = (ny: number) => offY + ny * drawH;
+
+  // 0. Optional Metric 3D Depth Heatmap Overlay (Depth-Anything-V2)
+  if (depthImg && depthImg.complete && depthImg.naturalWidth > 0) {
+    ctx.save();
+    ctx.globalAlpha = 0.50;
+    ctx.drawImage(depthImg, offX, offY, drawW, drawH);
+    ctx.globalAlpha = 1.0;
+
+    // Compact Depth Legend Bar in bottom-left corner
+    const lx = offX + 12 * dpr;
+    const ly = offY + drawH - 32 * dpr;
+    const lw = 152 * dpr;
+    const lh = 22 * dpr;
+    ctx.fillStyle = "rgba(3, 6, 13, 0.84)";
+    ctx.fillRect(lx, ly, lw, lh);
+    const grad = ctx.createLinearGradient(lx + 38 * dpr, 0, lx + lw - 34 * dpr, 0);
+    grad.addColorStop(0.0, "#ef4444");
+    grad.addColorStop(0.35, "#facc15");
+    grad.addColorStop(0.65, "#22d3ee");
+    grad.addColorStop(1.0, "#312e81");
+    ctx.fillStyle = grad;
+    ctx.fillRect(lx + 38 * dpr, ly + 8 * dpr, lw - 72 * dpr, 6 * dpr);
+    ctx.font = `600 ${9.5 * dpr}px JetBrains Mono, monospace`;
+    ctx.fillStyle = "#fca5a5";
+    ctx.fillText("2m", lx + 8 * dpr, ly + 14.5 * dpr);
+    ctx.fillStyle = "#93c5fd";
+    ctx.fillText("50m", lx + lw - 28 * dpr, ly + 14.5 * dpr);
+    ctx.restore();
+  }
+
+  // 0B. Scenario 12: Unknown 3D Depth Obstacle Box (non-YOLO obstacle protruding in ego corridor)
+  if (frame.unknown_obstacle?.bbox) {
+    const [ux1, uy1, ux2, uy2] = frame.unknown_obstacle.bbox;
+    const x1 = px(ux1);
+    const y1 = py(uy1);
+    const bw = Math.max(12 * dpr, px(ux2) - x1);
+    const bh = Math.max(12 * dpr, py(uy2) - y1);
+    ctx.save();
+    ctx.fillStyle = "rgba(249, 115, 22, 0.22)";
+    ctx.fillRect(x1, y1, bw, bh);
+    ctx.strokeStyle = "#f97316";
+    ctx.lineWidth = 2.4 * dpr;
+    ctx.setLineDash([6 * dpr, 4 * dpr]);
+    ctx.strokeRect(x1, y1, bw, bh);
+    ctx.setLineDash([]);
+    const lbl = `VẬT CẢN 3D · ${(frame.unknown_obstacle.dist_m ?? 0).toFixed(1)}m`;
+    ctx.font = `700 ${10.5 * dpr}px Inter, system-ui, sans-serif`;
+    const tw = ctx.measureText(lbl).width + 10 * dpr;
+    ctx.fillStyle = "rgba(234, 88, 12, 0.94)";
+    ctx.fillRect(x1, Math.max(offY + 2 * dpr, y1 - 19 * dpr), tw, 17 * dpr);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(lbl, x1 + 5 * dpr, Math.max(offY + 14 * dpr, y1 - 6.5 * dpr));
+    ctx.restore();
+  }
 
   // 1. Dynamic Curved Ego-Lane Corridor (follows steering / turn curvature)
   if (showCorridor) {
@@ -425,6 +492,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
 
   const [deepFusion, setDeepFusion] = useState<boolean>(true);
   const [farScan, setFarScan] = useState<boolean>(true);
+  const [showDepth, setShowDepth] = useState<boolean>(false);
   const [showCorridor, setShowCorridor] = useState<boolean>(true);
   const [showTrails, setShowTrails] = useState<boolean>(true);
   const [cautionThr, setCautionThr] = useState<number>(0.45);
@@ -444,6 +512,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const depthImgRef = useRef<HTMLImageElement | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recRafRef = useRef<number | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
@@ -470,10 +539,27 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   }, []);
 
   useEffect(() => {
-    if (overlayCanvasRef.current && videoRef.current) {
-      drawADASHud(overlayCanvasRef.current, videoRef.current, latest, showCorridor, showTrails);
+    const canvas = overlayCanvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video) return;
+
+    if (showDepth && latest?.depth_b64) {
+      let img = depthImgRef.current;
+      if (!img) {
+        img = new Image();
+        depthImgRef.current = img;
+      }
+      img.onload = () => {
+        if (overlayCanvasRef.current && videoRef.current) {
+          drawADASHud(overlayCanvasRef.current, videoRef.current, latest, showCorridor, showTrails, img);
+        }
+      };
+      img.src = `data:image/jpeg;base64,${latest.depth_b64}`;
+      drawADASHud(canvas, video, latest, showCorridor, showTrails, img.complete ? img : null);
+    } else {
+      drawADASHud(canvas, video, latest, showCorridor, showTrails, null);
     }
-  }, [latest, showCorridor, showTrails]);
+  }, [latest, showCorridor, showTrails, showDepth]);
 
   useEffect(() => {
     const ws = wsRef.current;
@@ -483,12 +569,13 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
           type: "config",
           deep_fusion: deepFusion,
           far_scan: farScan,
+          show_depth: showDepth,
           caution_threshold: cautionThr,
           danger_threshold: dangerThr,
         })
       );
     }
-  }, [deepFusion, farScan, cautionThr, dangerThr]);
+  }, [deepFusion, farScan, showDepth, cautionThr, dangerThr]);
 
   const stopRecording = () => {
     if (recRafRef.current !== null) {
@@ -695,6 +782,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             type: "config",
             deep_fusion: deepFusion,
             far_scan: farScan,
+            show_depth: showDepth,
             caution_threshold: cautionThr,
             danger_threshold: dangerThr,
           })
@@ -871,6 +959,20 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
               </span>
               <button
                 type="button"
+                onClick={() => setShowDepth((d) => !d)}
+                aria-pressed={showDepth}
+                aria-label={showDepth ? "Tắt lớp độ sâu 3D" : "Bật lớp độ sâu 3D"}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                  showDepth
+                    ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-200"
+                    : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                }`}
+              >
+                <Layers className={`h-3.5 w-3.5 ${showDepth ? "text-cyan-300" : "text-slate-400"}`} aria-hidden="true" />
+                <span className="hidden md:inline">3D Depth</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setSoundEnabled((s) => !s)}
                 aria-label={soundEnabled ? "Tắt âm thanh cảnh báo" : "Bật âm thanh cảnh báo"}
                 className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
@@ -922,7 +1024,11 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
               ))}
               <span className="hidden md:inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-medium text-cyan-300 whitespace-nowrap">
                 <Cpu className="h-3 w-3 text-cyan-400" aria-hidden="true" />
-                {latest?.engine_version === "v2_learned_fusion" ? "AI Fusion v2" : "Level-2 Physics"}
+                {latest?.engine_version === "v2_depth3d_fusion"
+                  ? "3D Depth + AI v2"
+                  : latest?.engine_version === "v2_learned_fusion"
+                  ? "AI Fusion v2"
+                  : "Level-2 3D"}
               </span>
             </div>
           </div>
@@ -1218,6 +1324,10 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={farScan} onChange={(e) => setFarScan(e.target.checked)} className="accent-cyan-400" />
                     Quét tầm xa Horizon (50–140m)
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={showDepth} onChange={(e) => setShowDepth(e.target.checked)} className="accent-cyan-400" />
+                    Hiển thị bản đồ độ sâu 3D
                   </label>
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={showCorridor} onChange={(e) => setShowCorridor(e.target.checked)} className="accent-cyan-400" />
