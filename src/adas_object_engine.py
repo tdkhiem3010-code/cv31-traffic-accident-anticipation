@@ -47,14 +47,14 @@ from src.physics_fusion import (
     merge_full_and_horizon_detections,
 )
 
-# COCO traffic-relevant classes
+# COCO traffic-relevant classes (with physical 3D dimensions for road-plane V2V & lane checks)
 ROAD_CLASSES: dict[int, dict[str, Any]] = {
-    0: {"en": "person", "vi": "Người đi bộ", "height_m": 1.70, "width_m": 0.55, "vulnerable": True},
-    1: {"en": "bicycle", "vi": "Xe đạp", "height_m": 1.45, "width_m": 0.65, "vulnerable": True},
-    2: {"en": "car", "vi": "Ô tô", "height_m": 1.50, "width_m": 1.85, "vulnerable": False},
-    3: {"en": "motorcycle", "vi": "Xe máy", "height_m": 1.35, "width_m": 0.80, "vulnerable": True},
-    5: {"en": "bus", "vi": "Xe buýt", "height_m": 3.05, "width_m": 2.55, "vulnerable": False},
-    7: {"en": "truck", "vi": "Xe tải", "height_m": 2.95, "width_m": 2.45, "vulnerable": False},
+    0: {"en": "person", "vi": "Người đi bộ", "height_m": 1.70, "width_m": 0.55, "length_m": 0.60, "vulnerable": True},
+    1: {"en": "bicycle", "vi": "Xe đạp", "height_m": 1.45, "width_m": 0.65, "length_m": 1.75, "vulnerable": True},
+    2: {"en": "car", "vi": "Ô tô", "height_m": 1.50, "width_m": 1.85, "length_m": 4.50, "vulnerable": False},
+    3: {"en": "motorcycle", "vi": "Xe máy", "height_m": 1.35, "width_m": 0.80, "length_m": 2.10, "vulnerable": True},
+    5: {"en": "bus", "vi": "Xe buýt", "height_m": 3.05, "width_m": 2.55, "length_m": 10.50, "vulnerable": False},
+    7: {"en": "truck", "vi": "Xe tải", "height_m": 2.95, "width_m": 2.45, "length_m": 8.20, "vulnerable": False},
 }
 ROAD_CLASS_IDS = list(ROAD_CLASSES.keys())
 
@@ -224,7 +224,7 @@ class ADASObjectEngine:
         device: str | None = None,
         imgsz: int = 896,
         far_imgsz: int = 576,
-        conf: float = 0.18,
+        conf: float = 0.16,
         enable_far_scan: bool = True,
     ) -> None:
         self.device_str = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -355,22 +355,24 @@ class ADASObjectEngine:
             ):
                 w_px, h_px = float(x2 - x1), float(y2 - y1)
                 cy = 0.5 * (y1 + y2)
-                if h_px < 9 or w_px < 7 or cy < ih * 0.10:
+                is_vuln = int(cls_id) in (0, 1, 3)
+                min_h, min_w = (8.0, 5.0) if is_vuln else (9.0, 7.0)
+                if h_px < min_h or w_px < min_w or cy < ih * 0.10:
                     continue
                 if y1 > ih * 0.84 and w_px > iw * 0.55:
                     continue  # Car hood reflection
                 full_dets.append((float(x1), float(y1), float(x2), float(y2), int(cls_id), float(cf), False))
 
-        # 2. Smart Horizon Far-Scan (magnifies distant 50m-140m road band where crash cues begin!)
+        # 2. Smart Horizon Far-Scan (magnifies distant 50m-140m road band + road shoulders!)
         if use_far_scan and iw >= 480 and ih >= 270:
-            hx1, hx2 = int(iw * 0.18), int(iw * 0.82)
-            hy1, hy2 = int(ih * 0.24), int(ih * 0.68)
+            hx1, hx2 = int(iw * 0.12), int(iw * 0.88)
+            hy1, hy2 = int(ih * 0.24), int(ih * 0.70)
             roi = frame_bgr[hy1:hy2, hx1:hx2]
             if roi.shape[0] >= 40 and roi.shape[1] >= 80:
                 res_far = self.yolo.predict(
                     roi,
                     imgsz=self.far_imgsz,
-                    conf=max(0.20, self.conf + 0.02),
+                    conf=max(0.18, self.conf + 0.02),
                     iou=0.48,
                     classes=ROAD_CLASS_IDS,
                     device=self.yolo_device,
@@ -385,8 +387,9 @@ class ADASObjectEngine:
                         fx1, fy1 = float(x1) + hx1, float(y1) + hy1
                         fx2, fy2 = float(x2) + hx1, float(y2) + hy1
                         w_px, h_px = fx2 - fx1, fy2 - fy1
-                        # Only keep genuinely small/distant or boundary-clear vehicles from far scan
-                        if h_px < 7 or w_px < 6 or h_px > ih * 0.38:
+                        is_vuln = int(cls_id) in (0, 1, 3)
+                        min_h, min_w = (6.0, 4.0) if is_vuln else (7.0, 6.0)
+                        if h_px < min_h or w_px < min_w or h_px > ih * 0.38:
                             continue
                         crop_dets.append((fx1, fy1, fx2, fy2, int(cls_id), float(cf), True))
 
@@ -425,9 +428,9 @@ class ADASObjectEngine:
                     iou = _box_iou(tb, (dx1, dy1, dx2, dy2))
                     dcx, dcy = 0.5 * (dx1 + dx2), 0.5 * (dy1 + dy2)
                     cdist = math.hypot(dcx - tcx, dcy - tcy) / tsize
-                    # Combined IoU + normalized center proximity (handles fast-approaching small cars)
-                    prox = max(0.0, 1.0 - cdist / 1.45)
-                    sim = 0.72 * iou + 0.28 * prox if iou > 0 else 0.35 * prox
+                    # Combined IoU + center proximity (keeps narrow pedestrians/motorbikes locked even during fast crossing!)
+                    prox = max(0.0, 1.0 - cdist / 1.50)
+                    sim = max(0.70 * iou + 0.30 * prox, 0.55 * prox) if iou > 0 else 0.45 * prox
                     cost[r, c] = 1.0 - sim
 
             row_ind, col_ind = linear_sum_assignment(cost)
@@ -446,7 +449,7 @@ class ADASObjectEngine:
 
         # Stage 2: Lower-confidence / occluded detections (>= 0.16) matched only to remaining tracks
         low_dets = [i for i in unmatched_dets if dets[i][5] < 0.28]
-        run_matching(list(unmatched_tracks), low_dets, min_score=0.32)
+        run_matching(list(unmatched_tracks), low_dets, min_score=0.26)
 
         active_ids: list[int] = []
         # Update matched tracks
@@ -463,10 +466,11 @@ class ADASObjectEngine:
             st.record_observation(t_sec, dist_m, x_m, conf=cf, far_scan=is_far)
             active_ids.append(tid)
 
-        # Spawn new tracks only for solid detections (>= 0.24)
+        # Spawn new tracks: slightly lower conf bar for pedestrians/cyclists/motorbikes
         for di in unmatched_dets:
             x1, y1, x2, y2, cls_id, cf, is_far = dets[di]
-            if cf < 0.24:
+            spawn_thr = 0.19 if int(cls_id) in (0, 1, 3) else 0.24
+            if cf < spawn_thr:
                 continue
             tid = self._next_track_id
             self._next_track_id += 1
@@ -569,11 +573,13 @@ class ADASObjectEngine:
                 n_close_15m += 1
 
             # Dynamic curved ego-lane center at this vehicle's distance!
-            # Curves with ego_yaw so turning on a bend doesn't falsely flag adjacent cars
+            # Uses physical vehicle half-width so cars/trucks cleanly in adjacent lanes stay OUTSIDE our lane.
             t_reach = obs.dist_m / max(ego_speed, 6.0)
             lane_center_x = float(np.clip(0.45 * ego_yaw * min(t_reach, 3.0) * obs.dist_m * 0.25, -4.5, 4.5))
             rel_x_lane = obs.x_m - lane_center_x
-            in_ego_lane = abs(rel_x_lane) <= 2.10
+            veh_half_w = 0.5 * float(info["width_m"])
+            inner_edge_x = abs(rel_x_lane) - veh_half_w
+            in_ego_lane = (abs(rel_x_lane) <= 1.50) or (inner_edge_x <= 0.72)
 
             if in_ego_lane:
                 n_ego_corridor += 1
@@ -606,57 +612,84 @@ class ADASObjectEngine:
             kin_map[tid] = kin
             rel_speeds.append(min(40.0, abs(kin["vz_m"]) + abs(kin["vx_m"])))
 
+            # Verify consistent inward lateral motion over >= 3 hits (eliminates 1-frame box-width jitter!)
+            closing_v = -kin["vz_m"]
+            hist_inward_v = 0.0
+            if len(st.history) >= 3:
+                h_old = st.history[-3]
+                h_dt = max(0.08, obs.t - h_old.t)
+                hist_vx = (obs.x_m - h_old.x_m) / h_dt
+                hist_inward_v = (-hist_vx if rel_x_lane > 0 else hist_vx)
+            inward_vx = (-kin["vx_m"] if rel_x_lane > 0 else kin["vx_m"])
+            min_cutin_v = 0.85 if st.cls_id in (0, 1) else 1.25
             pred_rel_x_12 = rel_x_lane + kin["vx_m"] * 1.2
+            pred_inner_edge_12 = abs(pred_rel_x_12) - veh_half_w
+
+            # Genuine lane violation / sudden cut-in or pedestrian crossing into our ego path
             entering_ego_lane = (
                 (not in_ego_lane)
-                and (abs(rel_x_lane) <= 7.2)
-                and (abs(pred_rel_x_12) <= 2.05)
-                and ((rel_x_lane > 0 and kin["vx_m"] < -1.15) or (rel_x_lane < 0 and kin["vx_m"] > 1.15))
+                and (st.hits >= 3)
+                and (abs(rel_x_lane) <= 5.8)
+                and (pred_inner_edge_12 <= 0.80)
+                and (inward_vx >= min_cutin_v)
+                and (hist_inward_v >= 0.45 * min_cutin_v)
             )
 
             not_clipped = (obs.y2 < img_h * 0.96) and (obs.x1 > img_w * 0.02) and (obs.x2 < img_w * 0.98)
             exp_rate = max(kin["dh_rel"], 0.72 * kin["dw_rel"]) if not_clipped else kin["dw_rel"]
+
+            # Stopping-distance physics: check if a collision is actually physically possible at current speed!
+            a_emg = 6.5 / weather_mult
+            d_stop_rel = (
+                (max(0.0, closing_v) ** 2) / (2.0 * a_emg) + max(0.0, closing_v) * 0.45
+                if closing_v > 0.0
+                else 0.0
+            )
+            braking_ratio = d_stop_rel / max(obs.dist_m, 1.0)
 
             risk_i = 0.0
             reason_i = ""
             tag_i = ""
             ttc_i: float | None = None
 
-            # 4A. Acceleration-Aware Forward Collision & Hard Braking (Ego-TTC)
-            if (in_ego_lane or entering_ego_lane) and obs.dist_m <= 55.0:
+            # 4A. Acceleration- & Speed-Aware Forward Collision (Ego-TTC)
+            if (in_ego_lane or entering_ego_lane) and st.hits >= 3 and obs.dist_m <= 55.0:
                 max_exp_rate = max(max_exp_rate, exp_rate)
-                closing_v = -kin["vz_m"]
                 max_closing_ego = max(max_closing_ego, closing_v)
                 if kin["az_m"] < -1.0:
                     max_decel_rel = max(max_decel_rel, -kin["az_m"])
 
-                ttc_kin = _solve_accel_ttc(obs.dist_m, kin["vz_m"], kin["az_m"])
-                ttc_opt = (1.0 / exp_rate) if exp_rate > 0.13 else None
-                if ttc_opt is not None and ttc_kin is not None:
-                    ttc_i = float(np.clip(0.55 * ttc_opt + 0.45 * ttc_kin, 0.12, 7.0))
-                elif ttc_opt is not None:
-                    ttc_i = float(np.clip(ttc_opt, 0.12, 7.0))
-                elif ttc_kin is not None and closing_v > 2.2:
-                    ttc_i = float(np.clip(ttc_kin, 0.12, 7.0))
+                # Require real closing speed (prevents stationary/creeping false alarms!)
+                real_closing = (closing_v >= 1.8) or (exp_rate >= 0.18 and closing_v >= 1.0)
+                if real_closing:
+                    ttc_kin = _solve_accel_ttc(obs.dist_m, kin["vz_m"], kin["az_m"])
+                    ttc_opt = (1.0 / exp_rate) if exp_rate > 0.15 else None
+                    if ttc_opt is not None and ttc_kin is not None:
+                        ttc_i = float(np.clip(0.50 * ttc_opt + 0.50 * ttc_kin, 0.12, 7.0))
+                    elif ttc_kin is not None:
+                        ttc_i = float(np.clip(ttc_kin, 0.12, 7.0))
+                    elif ttc_opt is not None and closing_v >= 1.4:
+                        ttc_i = float(np.clip(ttc_opt, 0.12, 7.0))
 
-                if ttc_i is not None:
+                if ttc_i is not None and (braking_ratio >= 0.35 or ttc_i <= 2.4 * weather_mult):
                     per_track_ttc[tid] = ttc_i
                     min_ttc_ego = min(min_ttc_ego, ttc_i)
-                    # Brake light or hard deceleration gives earlier alert boost
                     brake_boost = 0.11 * st.brake_cue + (0.08 if kin["az_m"] < -2.5 else 0.0)
                     t_danger = 1.35 * weather_mult
-                    t_caution = 2.65 * weather_mult
-                    if ttc_i <= t_danger:
-                        risk_i = max(risk_i, float(np.clip(0.84 + brake_boost, 0.84, 0.96)))
+                    t_caution = 2.55 * weather_mult
+                    # Creeping in slow traffic (< 12 km/h) with low closing speed -> cap to Caution, never red Danger
+                    creep_cap = 0.58 if (ego_speed < 3.5 and closing_v < 2.8) else 0.96
+                    if ttc_i <= t_danger and braking_ratio >= 0.55:
+                        risk_i = max(risk_i, min(creep_cap, float(np.clip(0.84 + brake_boost, 0.84, 0.96))))
                         tag_i = "PHANH GẤP" if st.brake_cue >= 0.45 else "TTC NGUY HIỂM"
-                        reason_i = f"{label_vi} #{tid} lao sát / phanh gấp (TTC {ttc_i:.1f}s)"
+                        reason_i = f"{label_vi} #{tid} lao sát / phanh gấp (TTC {ttc_i:.1f}s, {closing_v*3.6:.0f} km/h)"
                     elif ttc_i <= t_caution:
-                        r_mid = 0.46 + 0.36 * (t_caution - ttc_i) / max(t_caution - t_danger, 0.3) + brake_boost
-                        risk_i = max(risk_i, float(np.clip(r_mid, 0.46, 0.88)))
+                        r_mid = 0.46 + 0.34 * (t_caution - ttc_i) / max(t_caution - t_danger, 0.3) + brake_boost
+                        risk_i = max(risk_i, min(creep_cap, float(np.clip(r_mid, 0.46, 0.84))))
                         tag_i = "PHANH" if st.brake_cue >= 0.45 else "THU HẸP"
                         reason_i = f"{label_vi} #{tid} giảm tốc nhanh (TTC {ttc_i:.1f}s, {obs.dist_m:.0f}m)"
 
-                # Oncoming wrong-way vehicle inside ego corridor (extreme closing speed)
+                # Oncoming wrong-way vehicle strictly inside ego corridor (extreme closing speed)
                 if in_ego_lane and closing_v > 14.0 and exp_rate > 0.25 and obs.dist_m <= 50.0:
                     onc = float(np.clip((closing_v - 12.0) / 14.0, 0.4, 1.0))
                     max_oncoming_score = max(max_oncoming_score, onc)
@@ -668,33 +701,51 @@ class ADASObjectEngine:
                 if in_ego_lane and ego_speed >= 14.0 and closing_v >= 0.75 * ego_speed and obs.dist_m <= 45.0:
                     max_stall_hazard = max(max_stall_hazard, 0.85)
 
-            # 4B. Same-Speed Tailgating Hazard (Time Headway THW = dist / ego_speed)
-            if in_ego_lane and obs.dist_m <= 36.0 and ego_speed >= 7.5:
+            # 4B. Speed- & Braking-Aware Tailgating (THW = dist / ego_speed)
+            # Only caution at steady same-speed; escalate to Danger only if closing, braking, or ultra-short THW at highway speed
+            if in_ego_lane and st.hits >= 4 and obs.dist_m <= 36.0 and ego_speed >= 9.0 and kin["vz_m"] <= 0.8:
                 thw_s = obs.dist_m / max(ego_speed, 1.0)
                 per_track_thw[tid] = thw_s
-                safe_thw = 1.35 * weather_mult
+                safe_thw = 1.25 * weather_mult
                 if thw_s < safe_thw:
-                    thw_r = float(np.clip(0.44 + 0.42 * (safe_thw - thw_s) / safe_thw + 0.14 * st.brake_cue, 0.44, 0.90))
+                    severe_tailgate = (
+                        (thw_s < 0.65 and ego_speed >= 13.0)
+                        or (st.brake_cue >= 0.45 and thw_s < 1.1)
+                        or (kin["az_m"] < -2.0 and thw_s < 1.1)
+                        or (closing_v >= 2.0)
+                    )
+                    raw_thw = 0.44 + 0.40 * (safe_thw - thw_s) / safe_thw + 0.14 * st.brake_cue
+                    thw_r = float(np.clip(raw_thw, 0.44, 0.88 if severe_tailgate else 0.62))
                     max_thw_hazard = max(max_thw_hazard, thw_r)
                     if thw_r > risk_i:
                         risk_i = thw_r
                         tag_i = "BÁM ĐUÔI"
                         reason_i = f"Bám sát {label_vi} #{tid} ({obs.dist_m:.0f}m @ ~{env['ego_kmh']:.0f}km/h, THW {thw_s:.1f}s)"
 
-            # 4C. Very close bumper proximity (modulated by slow_urban_damp to cut tight-street FP!)
-            if in_ego_lane and obs.dist_m < 5.8 and kin["vz_m"] < -0.7:
-                prox_r = 0.86 * slow_urban_damp
+            # 4C. Speed-Gated Close Proximity (ONLY alert if relative speed can actually cause impact!)
+            if (
+                in_ego_lane
+                and st.hits >= 3
+                and obs.dist_m < 5.5
+                and closing_v >= 2.4
+                and braking_ratio >= 0.65
+            ):
+                prox_r = float(np.clip((0.76 + 0.16 * min(1.0, braking_ratio - 0.65)) * slow_urban_damp, 0.46, 0.90))
                 if prox_r > risk_i:
                     risk_i = prox_r
                     tag_i = "QUÁ SÁT"
-                    reason_i = f"{label_vi} #{tid} quá sát đầu xe ({obs.dist_m:.1f}m)"
+                    reason_i = f"{label_vi} #{tid} quá sát & đang lao tới ({obs.dist_m:.1f}m, {closing_v*3.6:.0f} km/h)"
 
-            # 4D. Sudden Lateral Cut-In / Vulnerable Road User Crossing
-            if entering_ego_lane and obs.dist_m <= 32.0:
-                lat_ttc = abs(rel_x_lane) / max(abs(kin["vx_m"]), 0.5)
-                if lat_ttc <= 1.9:
-                    vuln_bonus = 0.12 if info["vulnerable"] else 0.0
-                    cut_r = float(np.clip((0.50 + 0.36 * (1.9 - lat_ttc) / 1.9 + vuln_bonus) * (0.85 if ego_speed < 3.5 else 1.0), 0.45, 0.94))
+            # 4D. Sudden Lateral Cut-In / Pedestrian & Motorbike Crossing Into Ego Path
+            can_conflict_long = (closing_v >= -1.2) or (obs.dist_m <= 13.0) or bool(info["vulnerable"])
+            moving_hazard = (ego_speed >= 2.5) or (closing_v >= 1.5) or bool(info["vulnerable"])
+            if entering_ego_lane and obs.dist_m <= 28.0 and can_conflict_long and moving_hazard:
+                lat_gap_ego = max(0.2, inner_edge_x - 0.72)
+                lat_ttc = lat_gap_ego / max(inward_vx, 0.5)
+                if lat_ttc <= 1.8:
+                    vuln_bonus = 0.14 if info["vulnerable"] else 0.0
+                    speed_scale = 1.0 if (ego_speed >= 4.5 or closing_v >= 1.5 or info["vulnerable"]) else 0.80
+                    cut_r = float(np.clip((0.54 + 0.34 * (1.8 - lat_ttc) / 1.8 + vuln_bonus) * speed_scale, 0.48, 0.94))
                     max_cutin_score = max(max_cutin_score, cut_r)
                     if info["vulnerable"]:
                         max_vuln_hazard = max(max_vuln_hazard, cut_r)
@@ -702,8 +753,12 @@ class ADASObjectEngine:
                         risk_i = cut_r
                         ttc_i = min(ttc_i, lat_ttc) if ttc_i is not None else lat_ttc
                         per_track_ttc[tid] = ttc_i
-                        tag_i = "CẮT LÀN"
-                        reason_i = f"{label_vi} #{tid} tạt đầu / cắt làn gấp ({obs.dist_m:.0f}m, ~{lat_ttc:.1f}s)"
+                        tag_i = "NGƯỜI BĂNG QUA" if st.cls_id in (0, 1) else "CẮT LÀN"
+                        reason_i = (
+                            f"{label_vi} #{tid} băng qua đường đột ngột ({obs.dist_m:.0f}m, ~{lat_ttc:.1f}s)"
+                            if st.cls_id in (0, 1)
+                            else f"{label_vi} #{tid} sang làn tạt đầu gấp ({obs.dist_m:.0f}m, ~{lat_ttc:.1f}s)"
+                        )
 
             if st.far_scan and risk_i > 0:
                 max_far_hazard = max(max_far_hazard, risk_i)
@@ -714,7 +769,8 @@ class ADASObjectEngine:
                 per_track_tag[tid] = tag_i
                 ego_reasons.append((risk_i, tid, reason_i))
 
-        # 5. Camera-Compensated 2nd-Order V2V Pairwise Collision Prediction (incl. Far Horizon!)
+        # 5. 3D Road-Plane + 2D Camera-Compensated V2V Pairwise Collision Prediction
+        # Strictly gates out big vehicles driving peacefully in two separate parallel lanes!
         v2v_alerts: list[dict[str, Any]] = []
         max_v2v_risk = 0.0
         min_v2v_tcpa = 10.0
@@ -732,6 +788,7 @@ class ADASObjectEngine:
             kin_a = kin_map[tid_a]
             if st_a.hits < 3 or kin_a["dt_span"] < 0.18:
                 continue
+            info_a = ROAD_CLASSES.get(st_a.cls_id, ROAD_CLASSES[2])
 
             for idx_b in range(idx_a + 1, n_act):
                 tid_b = active_ids[idx_b]
@@ -742,20 +799,52 @@ class ADASObjectEngine:
                 kin_b = kin_map[tid_b]
                 if st_b.hits < 3 or kin_b["dt_span"] < 0.18:
                     continue
+                info_b = ROAD_CLASSES.get(st_b.cls_id, ROAD_CLASSES[2])
 
-                # Ground-plane depth consistency
+                # 5A. 3D Road-Plane Depth & Parallel-Lane Separation Gate (kills big-box 2D false overlaps!)
+                dz_m = obs_b.dist_m - obs_a.dist_m
+                dx_m = obs_b.x_m - obs_a.x_m
+                min_dist_pair = min(obs_a.dist_m, obs_b.dist_m)
+                max_depth_sep = max(8.0, 0.26 * min_dist_pair)
+                if abs(dz_m) > max_depth_sep:
+                    continue
+
+                comb_half_w = 0.5 * (float(info_a["width_m"]) + float(info_b["width_m"]))
+                comb_half_l = 0.5 * (float(info_a["length_m"]) + float(info_b["length_m"]))
+                lat_gap_now = abs(dx_m) - comb_half_w
+                long_gap_now = abs(dz_m) - comb_half_l
+
+                dvx_m = kin_b["vx_m"] - kin_a["vx_m"]
+                dvz_m = kin_b["vz_m"] - kin_a["vz_m"]
+                dv3_sq = dvx_m * dvx_m + dvz_m * dvz_m
+                dot3 = dx_m * dvx_m + dz_m * dvz_m
+                dist3_now = math.hypot(dx_m, dz_m)
+                closing_3d = (-dot3 / max(dist3_now, 0.5)) if dot3 < 0 else 0.0
+
+                # Predict 3D closest point of approach over [0, 2.0s]
+                tcpa_3d = float(np.clip(-dot3 / dv3_sq, 0.0, 2.0)) if (dot3 < 0 and dv3_sq > 0.25) else 0.0
+                pred_dx_m = dx_m + dvx_m * tcpa_3d
+                pred_dz_m = dz_m + dvz_m * tcpa_3d
+                pred_lat_gap = abs(pred_dx_m) - comb_half_w
+                pred_long_gap = abs(pred_dz_m) - comb_half_l
+
+                # If vehicles stay in two different parallel lanes (never converge laterally) -> NO V2V collision!
+                if lat_gap_now > 0.70 and pred_lat_gap > 0.50:
+                    continue
+
+                # Ground-plane pixel consistency
                 max_h = max(obs_a.h, obs_b.h)
-                if abs(obs_a.y2 - obs_b.y2) > 0.68 * max_h:
+                if abs(obs_a.y2 - obs_b.y2) > 0.62 * max_h:
                     continue
                 h_ratio = obs_a.h / max(obs_b.h, 1.0)
-                if h_ratio < 0.32 or h_ratio > 3.15:
+                if h_ratio < 0.35 or h_ratio > 2.85:
                     continue
 
                 scale = 0.5 * (max(obs_a.w, obs_a.h) + max(obs_b.w, obs_b.h))
                 dp_x = obs_b.cx - obs_a.cx
                 dp_y = obs_b.cy - obs_a.cy
                 dist_now = math.hypot(dp_x, dp_y)
-                if dist_now > scale * 5.8:
+                if dist_now > scale * 5.2:
                     continue
 
                 dv_x = kin_b["vx_px"] - kin_a["vx_px"]
@@ -767,13 +856,13 @@ class ADASObjectEngine:
                 v2v_risk = 0.0
                 tcpa = 0.0
 
-                if dot < 0 and dv_sq > 1e-4:
+                # Require real 3D closing speed (>= 2.4 m/s ~ 8.6 km/h) AND 3D footprint convergence
+                footprint_breach_3d = (pred_lat_gap <= 0.50) and (pred_long_gap <= 1.8)
+                if dot < 0 and dv_sq > 1e-4 and closing_3d >= 2.4 and footprint_breach_3d:
                     closing_norm = (-dot / max(dist_now, 1.0)) / max(scale, 8.0)
-                    # Slightly stricter closing threshold during sharp camera turns to prevent turn FP
-                    turn_guard = 0.58 + 0.35 * min(1.0, abs(ego_yaw))
+                    turn_guard = 0.60 + 0.35 * min(1.0, abs(ego_yaw))
                     if closing_norm >= turn_guard:
-                        tcpa = float(np.clip(-dot / dv_sq, 0.05, 2.2))
-                        # 2nd-order projected positions at tcpa
+                        tcpa = float(np.clip(0.5 * (-dot / dv_sq) + 0.5 * tcpa_3d, 0.05, 2.1))
                         pa_x = obs_a.cx + kin_a["vx_px"] * tcpa + 0.25 * float(np.clip(kin_a["ax_px"], -150, 150)) * tcpa * tcpa
                         pa_y = obs_a.cy + kin_a["vy_px"] * tcpa + 0.25 * float(np.clip(kin_a["ay_px"], -120, 120)) * tcpa * tcpa
                         pb_x = obs_b.cx + kin_b["vx_px"] * tcpa + 0.25 * float(np.clip(kin_b["ax_px"], -150, 150)) * tcpa * tcpa
@@ -782,22 +871,27 @@ class ADASObjectEngine:
 
                         box_a_p = (pa_x - obs_a.w * 0.5, pa_y - obs_a.h * 0.5, pa_x + obs_a.w * 0.5, pa_y + obs_a.h * 0.5)
                         box_b_p = (pb_x - obs_b.w * 0.5, pb_y - obs_b.h * 0.5, pb_x + obs_b.w * 0.5, pb_y + obs_b.h * 0.5)
-                        pred_iou = _box_iou(box_a_p, box_b_p, margin=0.12)
+                        pred_iou = _box_iou(box_a_p, box_b_p, margin=0.08)
 
-                        if (pred_iou >= 0.09 or d_min_norm <= 0.60) and tcpa <= 2.1:
-                            urgency = (2.1 - tcpa) / 2.1
+                        if (pred_iou >= 0.09 or d_min_norm <= 0.58) and tcpa <= 2.0:
+                            urgency = (2.0 - tcpa) / 2.0
                             closeness = max(pred_iou * 2.2, max(0.0, 1.0 - d_min_norm))
-                            speed_boost = min(1.0, (closing_norm - 0.50) / 1.5)
-                            v2v_risk = float(np.clip(0.46 + 0.28 * urgency + 0.18 * closeness + 0.12 * speed_boost, 0.46, 0.96))
+                            speed_boost = min(1.0, (closing_3d - 2.2) / 8.0)
+                            v2v_risk = float(np.clip(0.48 + 0.26 * urgency + 0.16 * closeness + 0.12 * speed_boost, 0.48, 0.96))
                             max_v2v_pred_iou = max(max_v2v_pred_iou, pred_iou)
                             max_v2v_closing = max(max_v2v_closing, closing_norm)
 
-                if cur_iou >= 0.24 and abs(obs_a.y2 - obs_b.y2) <= 0.38 * max_h:
-                    rel_speed_norm = math.sqrt(dv_sq) / max(scale, 8.0)
-                    if rel_speed_norm >= 0.65:
-                        v2v_risk = max(v2v_risk, 0.86)
-                        tcpa = min(tcpa, 0.2) if tcpa > 0 else 0.1
-                        max_v2v_cur_iou = max(max_v2v_cur_iou, cur_iou)
+                # Immediate physical impact: MUST overlap in BOTH 2D pixels AND 3D road plane with closing speed!
+                if (
+                    cur_iou >= 0.26
+                    and lat_gap_now <= 0.40
+                    and long_gap_now <= 1.2
+                    and closing_3d >= 2.2
+                    and abs(obs_a.y2 - obs_b.y2) <= 0.35 * max_h
+                ):
+                    v2v_risk = max(v2v_risk, 0.86)
+                    tcpa = min(tcpa, 0.2) if tcpa > 0 else 0.1
+                    max_v2v_cur_iou = max(max_v2v_cur_iou, cur_iou)
 
                 if v2v_risk >= 0.46:
                     min_v2v_tcpa = min(min_v2v_tcpa, tcpa)
@@ -946,9 +1040,9 @@ class ADASObjectEngine:
         # while extreme physical hazards (TTC < 1.3s, severe V2V >= 0.80, oncoming, tailgate) retain guardrail priority!
         if risk_ai_v2 is not None:
             hard_phys = max(
-                self.ema_ego if (min_ttc_ego <= 1.5 or max_oncoming_score >= 0.5 or max_cutin_score >= 0.72) else self.ema_ego * 0.78,
-                self.ema_v2v if max_v2v_risk >= 0.76 else self.ema_v2v * 0.80,
-                max_thw_hazard * 0.85,
+                self.ema_ego if (min_ttc_ego <= 1.45 or max_oncoming_score >= 0.5 or max_cutin_score >= 0.72) else self.ema_ego * 0.72,
+                self.ema_v2v if max_v2v_risk >= 0.76 else self.ema_v2v * 0.75,
+                max_thw_hazard if max_thw_hazard >= 0.76 else max_thw_hazard * 0.78,
             )
             risk_total = float(np.clip(max(risk_ai_v2, hard_phys), 0.0, 0.99))
             deep_display = risk_ai_v2
@@ -1016,7 +1110,8 @@ class ADASObjectEngine:
             t_reach = obs.dist_m / max(ego_speed, 6.0)
             lane_cx = float(np.clip(0.45 * ego_yaw * min(t_reach, 3.0) * obs.dist_m * 0.25, -4.5, 4.5))
             rel_x = obs.x_m - lane_cx
-            lane = "ego" if abs(rel_x) <= 2.10 else ("left" if rel_x < 0 else "right")
+            in_ego_cur = (abs(rel_x) <= 1.50) or ((abs(rel_x) - 0.5 * float(info["width_m"])) <= 0.72)
+            lane = "ego" if in_ego_cur else ("left" if rel_x < 0 else "right")
 
             tracks_out.append(
                 {

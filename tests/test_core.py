@@ -237,6 +237,90 @@ def test_adas_v2_synthetic_rtx2060_benchmark() -> None:
     print(f"[PASS] ADASObjectEngine v2 (YOLO11m-896 + FarScan-576 + TSM FP16 | {out['engine_version']}) on {eng.device_str}: {mean_ms:.1f} ms/frame ({1000.0/max(mean_ms,1):.1f} FPS)")
 
 
+def test_adas_v2_false_alarm_and_cutin_gates() -> None:
+    """Verify 3D parallel-lane separation, speed-gated proximity, genuine cut-in, and pedestrian crossing."""
+    from src.adas_object_engine import ADASObjectEngine, ROAD_CLASSES
+
+    eng = object.__new__(ADASObjectEngine)
+    eng.device_str = "cpu"
+    eng.yolo_device = "cpu"
+    eng.imgsz = 896
+    eng.far_imgsz = 576
+    eng.conf = 0.16
+    eng.enable_far_scan = False
+    eng.tsm = None
+    eng.fusion_net = None
+    eng.fusion_mean = None
+    eng.fusion_std = None
+    eng.fusion_temp = 1.0
+    eng.fusion_state = None
+    from src.physics_fusion import EgoMotionAndEnvEstimator
+    eng.env_est = EgoMotionAndEnvEstimator()
+    eng.tracks = {}
+    eng._next_track_id = 1
+    eng.ema_ego = 0.0
+    eng.ema_v2v = 0.0
+    eng.ema_deep = 0.0
+    eng.ema_ai_v2 = 0.0
+    eng.frame_counter = 0
+    eng.last_t = -1.0
+
+    img_w, img_h = 1280, 720
+    fx, fy = 0.65 * img_w, 1.15 * img_h
+    blank = np.full((img_h, img_w, 3), 90, dtype=np.uint8)
+
+    def box_for(cls_id: int, x_m: float, dist_m: float, cf: float = 0.85):
+        info = ROAD_CLASSES[cls_id]
+        h = (fy * info["height_m"]) / dist_m
+        w = (fx * info["width_m"]) / dist_m
+        cx = img_w * 0.5 + (x_m / dist_m) * fx
+        y2 = img_h * 0.62 + (fy * 0.9) / dist_m
+        y1 = y2 - h
+        return (cx - w * 0.5, y1, cx + w * 0.5, y2, cls_id, cf, False)
+
+    # Scenario 1: Two big trucks in two DIFFERENT parallel lanes (x=-3.2m & x=+3.2m), NO cut-in
+    eng.reset()
+    for step in range(6):
+        t = step * 0.2
+        dets = [box_for(7, -3.2, 18.0 - 0.1 * step), box_for(7, +3.2, 16.0 + 0.1 * step)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
+    assert len(out["v2v_alerts"]) == 0, f"Parallel trucks falsely triggered V2V: {out['v2v_alerts']}"
+    assert out["risk_ego"] == 0.0 and out["level"] == 0, f"Parallel trucks falsely triggered ego risk: {out}"
+
+    # Scenario 2: Close car (4.8m) creeping very slowly (closing only 0.6 m/s ~ 2 km/h) -> ZERO danger!
+    eng.reset()
+    for step in range(6):
+        t = step * 0.2
+        dets = [box_for(2, 0.0, 5.2 - 0.12 * step)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
+    assert out["level"] < 2 and out["risk_ego"] < 0.45, f"Slow creeping close car triggered false alarm: {out}"
+
+    # Scenario 3: Car suddenly cutting from right lane (x=3.8m -> 1.8m) into ego lane at 15m -> CẮT LÀN alert!
+    eng.reset()
+    for step in range(6):
+        t = step * 0.2
+        dets = [box_for(2, 3.8 - 0.42 * step, 16.0 - 0.25 * step)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
+    assert out["risk_ego"] >= 0.50 and any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"]), (
+        f"Sudden cut-in missed: risk_ego={out['risk_ego']} tracks={out['tracks']}"
+    )
+
+    # Scenario 4: Pedestrian (cls=0) stepping suddenly from right curb into ego path at 12m -> NGƯỜI BĂNG QUA!
+    eng.reset()
+    for step in range(6):
+        t = step * 0.2
+        dets = [box_for(0, 3.2 - 0.34 * step, 12.0 - 0.2 * step, cf=0.22)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=t, enable_deep_fusion=False)
+    assert out["risk_ego"] >= 0.55 and any(tr["tag"] == "NGƯỜI BĂNG QUA" for tr in out["tracks"]), (
+        f"Pedestrian crossing missed: risk_ego={out['risk_ego']} tracks={out['tracks']}"
+    )
+    print("[PASS] 3D lane separation, speed-gated proximity, genuine cut-in, and pedestrian crossing verified.")
+
+
 if __name__ == "__main__":
     test_causality_cnn_lstm_and_attention()
     test_causality_tsm()
@@ -245,4 +329,5 @@ if __name__ == "__main__":
     test_causal_physics_vision_net_and_streaming_parity()
     test_kalman_2nd_order_horizon_nms_and_env()
     test_adas_v2_synthetic_rtx2060_benchmark()
+    test_adas_v2_false_alarm_and_cutin_gates()
     print("\nALL CORE TESTS PASSED!")

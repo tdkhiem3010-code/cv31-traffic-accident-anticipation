@@ -70,7 +70,7 @@ def _get_adas_engine() -> ADASObjectEngine:
             device="cuda" if torch.cuda.is_available() else "cpu",
             imgsz=896,
             far_imgsz=576,
-            conf=0.18,
+            conf=0.16,
             enable_far_scan=True,
         )
     return _adas_engine
