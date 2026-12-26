@@ -1,16 +1,21 @@
 \begin{table*}[t]
 \centering
-\caption{RQ1 main benchmark comparison across temporal architectures on the Nexar Test split ($N=225$, strictly pre-event causal evaluation).}
+\caption{Main benchmark comparison across causal baselines (RQ1) and our Level-2 Causal Physics+Vision Fusion models on the frozen Nexar Test split ($N=225$, strictly pre-event $t \le t_{\text{event}}-0.05\text{s}$). Bold indicates best overall value.}
 \label{tab:rq1_main}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{lcccccccc}
 \toprule
 Model & AP Overall (\%) & mAP$_{4H}$ (\%) & AP@0.5s & AP@1.0s & AP@1.5s & AP@2.0s & mTTA (s) & FPR@R80 (\%) \\
 \midrule
-Baseline 1: CNN-LSTM (ConvNeXt-Tiny + BCE) & 68.62 & 67.32 & 69.19 & 67.74 & 66.52 & 65.81 & 3.314 & 54.9 \\
-Causal TSM (ResNet34) + BCE & 71.38 & 69.56 & 72.60 & 70.50 & 68.19 & 66.93 & 2.914 & 51.3 \\
-VideoMAE-base + BCE (Baseline 3) & 80.48 & 70.73 & 76.94 & 71.88 & 68.16 & 65.96 & 1.283 & 34.2 \\
+Baseline 1: CNN-LSTM (ConvNeXt-Tiny + BCE) & 68.62 & 67.32 & 69.19 & 67.74 & 66.52 & 65.81 & \textbf{3.314} & 54.9 \\
+Baseline 2: Causal TSM (ResNet34) + BCE & 71.38 & 69.56 & 72.60 & 70.50 & 68.19 & 66.93 & 2.914 & 51.3 \\
+Baseline 3: VideoMAE-base + BCE & 80.48 & 70.73 & 76.94 & 71.88 & 68.16 & 65.96 & 1.283 & 34.2 \\
 VideoMAE-base + CausalAttn + AdaLEA & 71.70 & 70.35 & 71.93 & 70.73 & 69.47 & 69.28 & 2.219 & 54.0 \\
+\midrule
+Level-2 Physics-Only (39-D Kalman+FarScan+Env, 3-seed) & 79.92 & 76.22 & 79.32 & 78.06 & 74.71 & 72.80 & 2.521 & 38.3 \\
+Level-2 Physics+Vision Fusion (ExpLoss, 3-seed) & 81.81 & 75.13 & 79.16 & 76.50 & 73.39 & 71.49 & 2.411 & 36.0 \\
+\textbf{Level-2 Physics+Vision Fusion (AdaLEA, 3-seed)} & \textbf{82.79} & \textbf{77.09} & \textbf{80.67} & \textbf{78.42} & \textbf{75.66} & \textbf{73.61} & 2.464 & 37.5 \\
+Level-2 Deployed Checkpoint (Val-Best AdaLEA) & 81.79 & 75.62 & 79.02 & 77.49 & 74.30 & 71.66 & 2.470 & \textbf{31.0} \\
 \bottomrule
 \end{tabular}}
 \end{table*}

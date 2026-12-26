@@ -222,3 +222,167 @@ class CausalTSMNet(nn.Module):
         # Global average pooling per frame -> (B, T, feature_dim)
         feats = x.mean(dim=(-2, -1))
         return self.temporal_head(feats).squeeze(-1)
+
+
+class CausalPhysicsVisionNet(nn.Module):
+    """CV-31 Level 2 Proposed Model: Strictly Causal Physics + Visual Context Risk Fusion.
+
+    Fuses:
+      - 40-D per-frame physics, 2nd-order kinematics, THW tailgating, brake cues,
+        V2V collision course, far-range horizon hazards & environment features (+ causal delta).
+      - 512-D Online Causal TSM visual embeddings (optional: set use_vision=False for Physics-Only ablation).
+
+    Outputs:
+      - risk_logits (B, T): Calibrated pre-collision anticipation logits.
+      - aux_logits  (B, T, 5): [ego_ttc, tailgate_thw, cut_in, v2v_ahead, env_braking] weak-supervised heads.
+      - attn_weights (B, T, T): Local causal attention weights.
+    """
+
+    def __init__(
+        self,
+        phys_dim: int = 40,
+        vis_dim: int = 512,
+        hidden_dim: int = 192,
+        num_layers: int = 2,
+        dropout: float = 0.25,
+        use_vision: bool = True,
+        use_temporal_attention: bool = True,
+        num_heads: int = 4,
+        attn_window_steps: int = 15,
+        num_aux_heads: int = 5,
+    ) -> None:
+        super().__init__()
+        self.phys_dim = int(phys_dim)
+        self.vis_dim = int(vis_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.use_vision = bool(use_vision)
+        self.use_temporal_attention = bool(use_temporal_attention)
+        self.attn_window_steps = int(attn_window_steps)
+
+        self.phys_encoder = nn.Sequential(
+            nn.LayerNorm(phys_dim * 2),
+            nn.Linear(phys_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+
+        if self.use_vision:
+            self.vis_encoder = nn.Sequential(
+                nn.LayerNorm(vis_dim),
+                nn.Linear(vis_dim, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.LayerNorm(hidden_dim),
+            )
+            self.fusion_gate = nn.Sequential(
+                nn.Linear(hidden_dim * 2, hidden_dim),
+                nn.Sigmoid(),
+            )
+            self.fusion_proj = nn.Sequential(
+                nn.Linear(hidden_dim * 2, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+        else:
+            self.vis_encoder = None
+            self.fusion_gate = None
+            self.fusion_proj = None
+
+        self.gru = nn.GRU(
+            input_size=hidden_dim,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+            bidirectional=False,
+        )
+        self.temporal_attn = (
+            CausalTemporalAttention(
+                embed_dim=hidden_dim,
+                num_heads=num_heads,
+                dropout=dropout,
+                window_steps=attn_window_steps,
+            )
+            if use_temporal_attention
+            else None
+        )
+        self.risk_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+        self.aux_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, num_aux_heads),
+        )
+
+    def _encode_step_features(
+        self, phys: torch.Tensor, vis: torch.Tensor | None, prev_phys: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if prev_phys is None:
+            delta = torch.zeros_like(phys)
+            if phys.size(1) > 1:
+                delta[:, 1:] = phys[:, 1:] - phys[:, :-1]
+        else:
+            delta = phys - prev_phys
+        p_feat = self.phys_encoder(torch.cat([phys, delta], dim=-1))
+        if self.use_vision and self.vis_encoder is not None and self.fusion_gate is not None and self.fusion_proj is not None:
+            v_feat = torch.zeros_like(p_feat) if vis is None else self.vis_encoder(vis)
+            cat = torch.cat([p_feat, v_feat], dim=-1)
+            gate = self.fusion_gate(cat)
+            blended = gate * p_feat + (1.0 - gate) * v_feat
+            return blended + self.fusion_proj(cat)
+        return p_feat
+
+    def forward(
+        self, phys: torch.Tensor, vis: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Batch causal forward: phys (B, T, P), vis (B, T, V) -> (risk_logits, aux_logits, attn)."""
+        x = self._encode_step_features(phys, vis)
+        h, _ = self.gru(x)
+        attn = None
+        if self.temporal_attn is not None:
+            h, attn = self.temporal_attn(h)
+        risk_logits = self.risk_head(h).squeeze(-1)
+        aux_logits = self.aux_head(h)
+        return risk_logits, aux_logits, attn
+
+    @torch.no_grad()
+    def step_online(
+        self,
+        phys_t: torch.Tensor,
+        vis_t: torch.Tensor | None,
+        state: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Exact 1-step incremental causal inference matching batch forward() on every step."""
+        prev_phys = state["prev_phys"] if state is not None else phys_t
+        gru_h = state["gru_h"] if state is not None else None
+        h_buf = state["h_buf"] if state is not None else None
+
+        x_t = self._encode_step_features(phys_t, vis_t, prev_phys=prev_phys)
+        h_t, new_gru_h = self.gru(x_t, gru_h)
+
+        if self.temporal_attn is not None:
+            new_buf = h_t if h_buf is None else torch.cat([h_buf, h_t], dim=1)
+            if new_buf.size(1) > self.attn_window_steps:
+                new_buf = new_buf[:, -self.attn_window_steps :, :]
+            h_attn, _ = self.temporal_attn(new_buf)
+            h_out = h_attn[:, -1:, :]
+        else:
+            new_buf = h_t
+            h_out = h_t
+
+        risk_logit = self.risk_head(h_out).squeeze(-1).squeeze(-1)
+        aux_logits = self.aux_head(h_out).squeeze(1)
+        new_state = {
+            "prev_phys": phys_t.detach(),
+            "gru_h": new_gru_h.detach(),
+            "h_buf": new_buf.detach(),
+        }
+        return risk_logit, aux_logits, new_state

@@ -124,8 +124,8 @@ class OnlineTSMStreamer:
         return stage(x)
 
     @torch.no_grad()
-    def step_tensor(self, x_batch: torch.Tensor) -> np.ndarray:
-        """Run 1 incremental causal step on tensor (B, 3, 224, 224) -> probs (B,)."""
+    def step_tensor_with_features(self, x_batch: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+        """Run 1 incremental causal step returning (probs (B,), feats_512 (B, 512))."""
         x = x_batch.to(self.device, non_blocking=True)
         with torch.amp.autocast(device_type=self.device.type, dtype=torch.float16, enabled=(self.device.type == "cuda")):
             x = self.backbone.maxpool(self.backbone.relu(self.backbone.bn1(self.backbone.conv1(x))))
@@ -135,7 +135,27 @@ class OnlineTSMStreamer:
             x = self._online_shift_and_run(3, self.backbone.layer4, x)
             feats = x.mean(dim=(-2, -1))  # (B, 512)
             logits = self.temporal_head(feats).squeeze(-1)  # (B,)
-        return torch.sigmoid(logits.float()).cpu().numpy().astype(np.float32)
+        probs = torch.sigmoid(logits.float()).cpu().numpy().astype(np.float32)
+        feats_np = feats.float().cpu().numpy().astype(np.float32)
+        return probs, feats_np
+
+    @torch.no_grad()
+    def step_tensor(self, x_batch: torch.Tensor) -> np.ndarray:
+        """Run 1 incremental causal step on tensor (B, 3, 224, 224) -> probs (B,)."""
+        probs, _ = self.step_tensor_with_features(x_batch)
+        return probs
+
+    def step_frame_with_features(
+        self,
+        frame_bgr: np.ndarray,
+        ema_alpha: float = 0.60,
+    ) -> tuple[float, float, np.ndarray]:
+        """Single full-view online TSM step -> (raw_prob, ema_prob, feat_512)."""
+        batch_np = preprocess_dual_views(frame_bgr, enable_horizon_zoom=False)
+        probs, feats = self.step_tensor_with_features(torch.from_numpy(batch_np))
+        raw_p = float(probs[0])
+        self.ema_full = raw_p if self.ema_full is None else (ema_alpha * raw_p + (1.0 - ema_alpha) * self.ema_full)
+        return raw_p, float(self.ema_full), feats[0]
 
     def step_frame(
         self,

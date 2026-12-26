@@ -58,26 +58,33 @@ def _get_adas_engine() -> ADASObjectEngine:
     global _adas_engine
     if _adas_engine is None:
         ckpts = ARTIFACTS_DIR / "checkpoints"
-        yolo_path = ckpts / "yolo11s.pt"
+        yolo_m = ckpts / "yolo11m.pt"
+        yolo_s = ckpts / "yolo11s.pt"
+        yolo_path = str(yolo_m) if yolo_m.exists() else (str(yolo_s) if yolo_s.exists() else "yolo11m.pt")
         tsm_path = ckpts / "best_tsm_resnet34_bce.pt"
+        fusion_path = ckpts / "best_causal_physics_vision_v2.pt"
         _adas_engine = ADASObjectEngine(
-            yolo_weights=str(yolo_path) if yolo_path.exists() else "yolo11s.pt",
+            yolo_weights=yolo_path,
             tsm_checkpoint=tsm_path if tsm_path.exists() else None,
+            fusion_checkpoint=fusion_path if fusion_path.exists() else None,
             device="cuda" if torch.cuda.is_available() else "cpu",
-            imgsz=960,
-            conf=0.22,
+            imgsz=896,
+            far_imgsz=576,
+            conf=0.18,
+            enable_far_scan=True,
         )
     return _adas_engine
 
 
 @app.websocket("/ws/adas")
 async def adas_object_ws(ws: WebSocket):
-    """Real-time C08/ADAS Object-Centric Collision Anticipation WebSocket (~22ms on RTX 2060)."""
+    """Real-time C08/ADAS Level-2 Physics + Vision Collision Anticipation WebSocket."""
     await ws.accept()
     adas = _get_adas_engine()
     adas.reset()
     cfg = {
         "deep_fusion": True,
+        "far_scan": True,
         "caution_threshold": 0.45,
         "danger_threshold": 0.72,
     }
@@ -95,7 +102,7 @@ async def adas_object_ws(ws: WebSocket):
                     adas.reset()
                     await ws.send_json({"type": "ack", "event": "reset"})
                 elif mtype == "config":
-                    for k in ("deep_fusion", "caution_threshold", "danger_threshold"):
+                    for k in ("deep_fusion", "far_scan", "caution_threshold", "danger_threshold"):
                         if k in data:
                             cfg[k] = data[k]
                     await ws.send_json({"type": "ack", "event": "config", "config": cfg})
@@ -114,6 +121,7 @@ async def adas_object_ws(ws: WebSocket):
                     frame_bgr,
                     t_sec=t_sec,
                     enable_deep_fusion=bool(cfg["deep_fusion"]),
+                    enable_far_scan=bool(cfg["far_scan"]),
                     caution_threshold=float(cfg["caution_threshold"]),
                     danger_threshold=float(cfg["danger_threshold"]),
                 )

@@ -1,6 +1,6 @@
 {
   "status": "ready",
-  "updated_at": "2026-12-24",
+  "updated_at": "2026-12-26",
   "eda": {
     "total_videos": 1500,
     "n_positive": 750,
@@ -100,8 +100,105 @@
       "mtta": 2.219092837858508,
       "tta_r80": 2.7027739119776975,
       "fpr_r80": 0.5398230088495576
+    },
+    {
+      "method": "Đề xuất Mức 2 (Physics-Only: YOLO11m + FarScan + Kalman2D + Env)",
+      "backbone": "CausalPhysicsNet (39-D)",
+      "ap_overall": 0.7992209037926061,
+      "map_horizons": 0.7622206205475134,
+      "ap_05": 0.7931565227609716,
+      "ap_10": 0.7805934094819128,
+      "ap_15": 0.7470994344774958,
+      "ap_20": 0.7280331154696732,
+      "mtta": 2.5207373887945606,
+      "tta_r80": 3.14847613285206,
+      "fpr_r80": 0.3834808259587021
+    },
+    {
+      "method": "Đề xuất Mức 2 (Physics+Vision Fusion + AdaLEA, 3-seed Mean)",
+      "backbone": "CausalPhysicsVisionNet",
+      "ap_overall": 0.8278964881119343,
+      "map_horizons": 0.7708946317616344,
+      "ap_05": 0.806695020299939,
+      "ap_10": 0.7842421759759794,
+      "ap_15": 0.7565623049074919,
+      "ap_20": 0.7360790258631273,
+      "mtta": 2.4644264147810158,
+      "tta_r80": 3.2451205844455298,
+      "fpr_r80": 0.3746312684365782
+    },
+    {
+      "method": "Đề xuất Mức 2 (Checkpoint triển khai — Val-Best AdaLEA)",
+      "backbone": "CausalPhysicsVisionNet",
+      "ap_overall": 0.8178734840881137,
+      "map_horizons": 0.7561589677169769,
+      "ap_05": 0.7902029596855732,
+      "ap_10": 0.7749042186984101,
+      "ap_15": 0.7429601437160804,
+      "ap_20": 0.7165685487678437,
+      "mtta": 2.4698201742696044,
+      "tta_r80": 3.0397853840298126,
+      "fpr_r80": 0.30973451327433627
     }
   ],
+  "level2_fusion": {
+    "hardware_latency_ms": 53.8,
+    "hardware_fps": 18.6,
+    "selected_checkpoint": "Level2_PhysicsVision_AdaLEA (seed=102, T=3.03)",
+    "calibrated_thresholds": {
+      "caution_default": 0.45,
+      "danger_default": 0.72,
+      "val_fpr10": 0.675,
+      "val_fpr5": 0.79
+    },
+    "runs_3seed": [
+      {
+        "method": "Mức 2: Chỉ Vật lý & Môi trường (39-D, không TSM)",
+        "ap_overall_mean": 0.7992209037926061,
+        "ap_overall_std": 0.01788679690176365,
+        "map_horizons_mean": 0.7622206205475134,
+        "map_horizons_std": 0.014133526801855718,
+        "ap_05_mean": 0.7931565227609716,
+        "ap_10_mean": 0.7805934094819128,
+        "ap_20_mean": 0.7280331154696732,
+        "mtta_mean": 2.5207373887945606,
+        "mtta_std": 0.256405291746833,
+        "tta_r80_mean": 3.14847613285206,
+        "fpr_r80_mean": 0.3834808259587021,
+        "fpr10_actual_fpr": 0.06784660766961652
+      },
+      {
+        "method": "Mức 2: Hợp nhất Vật lý + TSM (ExpLoss + Hard-Neg)",
+        "ap_overall_mean": 0.8180834497264078,
+        "ap_overall_std": 0.008710474759680903,
+        "map_horizons_mean": 0.7513476017304296,
+        "map_horizons_std": 0.008616674389285036,
+        "ap_05_mean": 0.7915951967793083,
+        "ap_10_mean": 0.7649818831241841,
+        "ap_20_mean": 0.7149180893898649,
+        "mtta_mean": 2.4110754115282713,
+        "mtta_std": 0.0779666085707972,
+        "tta_r80_mean": 3.1922274525960286,
+        "fpr_r80_mean": 0.359882005899705,
+        "fpr10_actual_fpr": 0.10029498525073748
+      },
+      {
+        "method": "Mức 2: Hợp nhất Vật lý + TSM (AdaLEA + Hard-Neg)",
+        "ap_overall_mean": 0.8278964881119343,
+        "ap_overall_std": 0.01016347586209697,
+        "map_horizons_mean": 0.7708946317616344,
+        "map_horizons_std": 0.01264019352306539,
+        "ap_05_mean": 0.806695020299939,
+        "ap_10_mean": 0.7842421759759794,
+        "ap_20_mean": 0.7360790258631273,
+        "mtta_mean": 2.4644264147810158,
+        "mtta_std": 0.033642790624985826,
+        "tta_r80_mean": 3.2451205844455298,
+        "fpr_r80_mean": 0.3746312684365782,
+        "fpr10_actual_fpr": 0.06784660766961652
+      }
+    ]
+  },
   "rq2_ablation": [
     {
       "method": "CNN-LSTM + BCE (Baseline 1)",

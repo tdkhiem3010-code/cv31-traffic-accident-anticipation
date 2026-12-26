@@ -8,13 +8,18 @@ import {
   CheckCircle2,
   ChevronDown,
   Circle,
+  CloudRain,
+  Compass,
+  Cpu,
   FileVideo,
   Gauge,
+  Moon,
   Play,
   RotateCcw,
   ShieldAlert,
   SlidersHorizontal,
   Square,
+  Sun,
   Upload,
   Volume2,
   VolumeX,
@@ -29,11 +34,17 @@ interface TrackedObject {
   dist_m: number;
   lane: "ego" | "left" | "right";
   ttc_ego: number | null;
+  thw_s?: number | null;
+  accel_mps2?: number;
+  brake_on?: boolean;
+  far_scan?: boolean;
+  tag?: string;
   risk: number;
   status: "safe" | "caution" | "danger";
   reason: string;
   trail: [number, number][];
   pred_pos: [number, number] | null;
+  pred_curve?: [number, number][];
 }
 
 interface V2VAlert {
@@ -47,19 +58,36 @@ interface V2VAlert {
   reason: string;
 }
 
+interface EnvTelemetry {
+  time_tag: string;
+  weather_tag: string;
+  road_tag: string;
+  ego_kmh: number;
+  ego_accel_mps2: number;
+  ego_yaw_rad_s: number;
+  night_score: number;
+  fog_rain_score: number;
+}
+
 interface ADASFramePayload {
   type: "adas_frame";
   t: number;
   latency_ms: number;
   device: string;
+  engine_version?: string;
   n_vehicles: number;
   level: 0 | 1 | 2;
   risk_total: number;
   risk_ego: number;
   risk_v2v: number;
   risk_deep: number;
+  risk_ai_v2?: number | null;
+  aux_probs?: number[] | null;
   primary_source: string;
   primary_reason: string;
+  hazard_tags?: string[];
+  env?: EnvTelemetry;
+  corridor_poly?: [number, number][];
   caution_threshold: number;
   danger_threshold: number;
   tracks: TrackedObject[];
@@ -141,27 +169,37 @@ function drawADASHud(
   const px = (nx: number) => offX + nx * drawW;
   const py = (ny: number) => offY + ny * drawH;
 
-  // 1. Perspective Ego-Lane Corridor
+  // 1. Dynamic Curved Ego-Lane Corridor (follows steering / turn curvature)
   if (showCorridor) {
     const egoColor =
       frame.risk_ego >= frame.danger_threshold
-        ? "rgba(239, 68, 68, 0.22)"
+        ? "rgba(239, 68, 68, 0.20)"
         : frame.risk_ego >= frame.caution_threshold
-        ? "rgba(245, 158, 11, 0.18)"
-        : "rgba(34, 211, 238, 0.10)";
+        ? "rgba(245, 158, 11, 0.16)"
+        : "rgba(34, 211, 238, 0.09)";
     const egoBorder =
       frame.risk_ego >= frame.danger_threshold
-        ? "rgba(248, 113, 113, 0.80)"
+        ? "rgba(248, 113, 113, 0.82)"
         : frame.risk_ego >= frame.caution_threshold
         ? "rgba(251, 191, 36, 0.72)"
-        : "rgba(34, 211, 238, 0.38)";
+        : "rgba(34, 211, 238, 0.42)";
+
+    const poly =
+      frame.corridor_poly && frame.corridor_poly.length >= 4
+        ? frame.corridor_poly
+        : ([
+            [0.28, 0.98],
+            [0.43, 0.56],
+            [0.57, 0.56],
+            [0.72, 0.98],
+          ] as [number, number][]);
 
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(px(0.28), py(0.98));
-    ctx.lineTo(px(0.43), py(0.56));
-    ctx.lineTo(px(0.57), py(0.56));
-    ctx.lineTo(px(0.72), py(0.98));
+    poly.forEach(([nx, ny], idx) => {
+      if (idx === 0) ctx.moveTo(px(nx), py(ny));
+      else ctx.lineTo(px(nx), py(ny));
+    });
     ctx.closePath();
     ctx.fillStyle = egoColor;
     ctx.fill();
@@ -169,17 +207,27 @@ function drawADASHud(
     ctx.lineWidth = 1.8 * dpr;
     ctx.stroke();
 
-    ctx.setLineDash([8 * dpr, 8 * dpr]);
-    ctx.beginPath();
-    ctx.moveTo(px(0.5), py(0.98));
-    ctx.lineTo(px(0.5), py(0.56));
-    ctx.strokeStyle = "rgba(34, 211, 238, 0.30)";
-    ctx.lineWidth = 1.4 * dpr;
-    ctx.stroke();
+    // Dynamic curved centerline computed from paired left/right corridor edges
+    const half = Math.floor(poly.length / 2);
+    if (half >= 2) {
+      ctx.setLineDash([8 * dpr, 8 * dpr]);
+      ctx.beginPath();
+      for (let i = 0; i < half; i++) {
+        const lPt = poly[i];
+        const rPt = poly[poly.length - 1 - i];
+        const mx = px(0.5 * (lPt[0] + rPt[0]));
+        const my = py(0.5 * (lPt[1] + rPt[1]));
+        if (i === 0) ctx.moveTo(mx, my);
+        else ctx.lineTo(mx, my);
+      }
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.34)";
+      ctx.lineWidth = 1.4 * dpr;
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
-  // 2. Motion Trails & Predicted Future Trajectory Vectors
+  // 2. Motion Trails & Smooth Curved 2nd-Order 1.2s Trajectory Paths
   if (showTrails) {
     for (const tr of frame.tracks) {
       const color =
@@ -193,39 +241,49 @@ function drawADASHud(
           else ctx.lineTo(px(tx), py(ty));
         });
         ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.65;
-        ctx.lineWidth = 2 * dpr;
+        ctx.globalAlpha = 0.6;
+        ctx.lineWidth = 1.8 * dpr;
         ctx.stroke();
         ctx.restore();
       }
 
-      if (tr.pred_pos) {
+      const curvePts =
+        tr.pred_curve && tr.pred_curve.length >= 2
+          ? tr.pred_curve
+          : tr.pred_pos
+          ? [tr.pred_pos]
+          : [];
+
+      if (curvePts.length > 0) {
         const cx = 0.5 * (tr.bbox[0] + tr.bbox[2]);
         const cy = 0.5 * (tr.bbox[1] + tr.bbox[3]);
         const x0 = px(cx);
         const y0 = py(cy);
-        const x1 = px(tr.pred_pos[0]);
-        const y1 = py(tr.pred_pos[1]);
-        const dx = x1 - x0;
-        const dy = y1 - y0;
-        const len = Math.hypot(dx, dy);
+        const lastPt = curvePts[curvePts.length - 1];
+        const xEnd = px(lastPt[0]);
+        const yEnd = py(lastPt[1]);
+        const len = Math.hypot(xEnd - x0, yEnd - y0);
         if (len > 8 * dpr) {
+          const strokeCol =
+            tr.status === "danger" ? "#f87171" : tr.status === "caution" ? "#fbbf24" : "#38bdf8";
           ctx.save();
-          ctx.strokeStyle = tr.status === "danger" ? "#f87171" : "#fbbf24";
-          ctx.fillStyle = tr.status === "danger" ? "#f87171" : "#fbbf24";
-          ctx.lineWidth = 2 * dpr;
+          ctx.strokeStyle = strokeCol;
+          ctx.fillStyle = strokeCol;
+          ctx.lineWidth = (tr.status === "safe" ? 1.6 : 2.2) * dpr;
           ctx.setLineDash([4 * dpr, 3 * dpr]);
           ctx.beginPath();
           ctx.moveTo(x0, y0);
-          ctx.lineTo(x1, y1);
+          curvePts.forEach(([nx, ny]) => ctx.lineTo(px(nx), py(ny)));
           ctx.stroke();
           ctx.setLineDash([]);
-          const angle = Math.atan2(dy, dx);
-          const head = 7 * dpr;
+
+          const prevPt = curvePts.length >= 2 ? curvePts[curvePts.length - 2] : ([cx, cy] as [number, number]);
+          const angle = Math.atan2(yEnd - py(prevPt[1]), xEnd - px(prevPt[0]));
+          const head = 6.5 * dpr;
           ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x1 - head * Math.cos(angle - Math.PI / 6), y1 - head * Math.sin(angle - Math.PI / 6));
-          ctx.lineTo(x1 - head * Math.cos(angle + Math.PI / 6), y1 - head * Math.sin(angle + Math.PI / 6));
+          ctx.moveTo(xEnd, yEnd);
+          ctx.lineTo(xEnd - head * Math.cos(angle - Math.PI / 6), yEnd - head * Math.sin(angle - Math.PI / 6));
+          ctx.lineTo(xEnd - head * Math.cos(angle + Math.PI / 6), yEnd - head * Math.sin(angle + Math.PI / 6));
           ctx.closePath();
           ctx.fill();
           ctx.restore();
@@ -291,7 +349,13 @@ function drawADASHud(
     const bh = Math.max(4, y2 - y1);
 
     const strokeColor =
-      tr.status === "danger" ? "#ef4444" : tr.status === "caution" ? "#f59e0b" : "#10b981";
+      tr.status === "danger"
+        ? "#ef4444"
+        : tr.status === "caution"
+        ? "#f59e0b"
+        : tr.far_scan
+        ? "#38bdf8"
+        : "#10b981";
     const fillBg =
       tr.status === "danger"
         ? "rgba(239, 68, 68, 0.16)"
@@ -304,7 +368,7 @@ function drawADASHud(
     ctx.fillRect(x1, y1, bw, bh);
 
     ctx.strokeStyle = strokeColor;
-    ctx.globalAlpha = 0.45;
+    ctx.globalAlpha = 0.48;
     ctx.lineWidth = 1.2 * dpr;
     ctx.strokeRect(x1, y1, bw, bh);
 
@@ -318,8 +382,20 @@ function drawADASHud(
     ctx.moveTo(x2 - cl, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - cl);
     ctx.stroke();
 
-    const ttcTag = tr.ttc_ego !== null ? ` · TTC ${tr.ttc_ego.toFixed(1)}s` : "";
-    const text = `#${tr.id} ${tr.label_vi} · ${tr.dist_m.toFixed(0)}m${ttcTag}`;
+    const kinTag =
+      tr.ttc_ego !== null
+        ? ` · TTC ${tr.ttc_ego.toFixed(1)}s`
+        : tr.thw_s != null && tr.thw_s < 1.5
+        ? ` · THW ${tr.thw_s.toFixed(1)}s`
+        : "";
+    const cueTag = tr.tag
+      ? ` · ${tr.tag}`
+      : tr.brake_on
+      ? " · PHANH"
+      : tr.far_scan
+      ? " · XA"
+      : "";
+    const text = `#${tr.id} ${tr.label_vi} · ${tr.dist_m.toFixed(0)}m${kinTag}${cueTag}`;
     ctx.font = `600 ${10.5 * dpr}px Inter, system-ui, sans-serif`;
     const tw = ctx.measureText(text).width + 10 * dpr;
     const th = 17 * dpr;
@@ -330,7 +406,9 @@ function drawADASHud(
         ? "rgba(220, 38, 38, 0.92)"
         : tr.status === "caution"
         ? "rgba(217, 119, 6, 0.92)"
-        : "rgba(15, 23, 42, 0.84)";
+        : tr.brake_on
+        ? "rgba(190, 18, 60, 0.88)"
+        : "rgba(15, 23, 42, 0.86)";
     ctx.fillRect(x1, ly, tw, th);
     ctx.fillStyle = "#f8fafc";
     ctx.fillText(text, x1 + 5 * dpr, ly + 12.5 * dpr);
@@ -346,6 +424,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   const [deepFusion, setDeepFusion] = useState<boolean>(true);
+  const [farScan, setFarScan] = useState<boolean>(true);
   const [showCorridor, setShowCorridor] = useState<boolean>(true);
   const [showTrails, setShowTrails] = useState<boolean>(true);
   const [cautionThr, setCautionThr] = useState<number>(0.45);
@@ -403,12 +482,13 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
         JSON.stringify({
           type: "config",
           deep_fusion: deepFusion,
+          far_scan: farScan,
           caution_threshold: cautionThr,
           danger_threshold: dangerThr,
         })
       );
     }
-  }, [deepFusion, cautionThr, dangerThr]);
+  }, [deepFusion, farScan, cautionThr, dangerThr]);
 
   const stopRecording = () => {
     if (recRafRef.current !== null) {
@@ -544,7 +624,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
     if (inFlightRef.current || video.readyState < 2) return;
     if (sourceMode === "video" && (video.paused || video.ended)) return;
 
-    const targetW = Math.min(960, video.videoWidth || 960);
+    const targetW = Math.min(1024, video.videoWidth || 1024);
     const targetH = Math.max(240, Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * targetW));
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
@@ -573,7 +653,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
         wsRef.current.send(pkt);
       },
       "image/jpeg",
-      0.82
+      0.85
     );
   };
 
@@ -614,6 +694,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
           JSON.stringify({
             type: "config",
             deep_fusion: deepFusion,
+            far_scan: farScan,
             caution_threshold: cautionThr,
             danger_threshold: dangerThr,
           })
@@ -804,6 +885,48 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             </div>
           </div>
 
+          {/* Fixed-Height Environment & Ego-Kinematics Strip (Zero Layout Shift) */}
+          <div className="flex h-9 items-center justify-between gap-3 border-b border-slate-800/70 bg-slate-950/90 px-3.5 text-[11px]">
+            <div className="flex min-w-0 items-center gap-3 font-mono tabular-nums text-slate-300">
+              <span className="inline-flex items-center gap-1.5 shrink-0">
+                {(latest?.env?.night_score ?? 0) > 0.45 ? (
+                  <Moon className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                ) : (
+                  <Sun className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+                )}
+                {latest?.env?.time_tag ?? "Ban ngày"}
+              </span>
+              <span className="text-slate-700" aria-hidden="true">·</span>
+              <span className="hidden sm:inline-flex items-center gap-1.5 shrink-0">
+                <CloudRain
+                  className={`h-3.5 w-3.5 ${(latest?.env?.fog_rain_score ?? 0) > 0.45 ? "text-sky-400" : "text-slate-500"}`}
+                  aria-hidden="true"
+                />
+                {latest?.env?.weather_tag ?? "Quang đãng"}
+              </span>
+              <span className="hidden sm:inline text-slate-700" aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1.5 shrink-0 text-cyan-300">
+                <Compass className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                {latest?.env ? `${latest.env.road_tag} · ~${Math.round(latest.env.ego_kmh)} km/h` : "Chờ luồng camera"}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5 overflow-hidden">
+              {(latest?.hazard_tags ?? []).slice(0, 2).map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200 whitespace-nowrap"
+                >
+                  {tag}
+                </span>
+              ))}
+              <span className="hidden md:inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-medium text-cyan-300 whitespace-nowrap">
+                <Cpu className="h-3 w-3 text-cyan-400" aria-hidden="true" />
+                {latest?.engine_version === "v2_learned_fusion" ? "AI Fusion v2" : "Level-2 Physics"}
+              </span>
+            </div>
+          </div>
+
           {/* 16:9 Video + Pixel-Perfect Vehicle/V2V Canvas HUD */}
           <div
             onDragOver={handleDragOver}
@@ -900,7 +1023,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
               </span>
               <span className="flex items-center gap-1.5 text-cyan-300">
                 <span className="h-2 w-2 rounded-full bg-cyan-400" aria-hidden="true" />
-                TSM {((latest?.risk_deep ?? 0) * 100).toFixed(0)}%
+                {latest?.risk_ai_v2 != null ? "AI Fusion v2" : "TSM"} {((latest?.risk_deep ?? 0) * 100).toFixed(0)}%
               </span>
             </div>
           </div>
@@ -1090,15 +1213,19 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
                 <div className="space-y-1.5">
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={deepFusion} onChange={(e) => setDeepFusion(e.target.checked)} className="accent-cyan-400" />
-                    AI Ngữ cảnh (Causal TSM)
+                    AI Hợp nhất Vật lý + Thị giác (v2)
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={farScan} onChange={(e) => setFarScan(e.target.checked)} className="accent-cyan-400" />
+                    Quét tầm xa Horizon (50–140m)
                   </label>
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={showCorridor} onChange={(e) => setShowCorridor(e.target.checked)} className="accent-cyan-400" />
-                    Hành lang làn đường
+                    Hành lang làn đường động
                   </label>
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={showTrails} onChange={(e) => setShowTrails(e.target.checked)} className="accent-cyan-400" />
-                    Quỹ đạo &amp; mũi tên 1.2s
+                    Quỹ đạo cong bậc 2 (1.2s)
                   </label>
                 </div>
 
@@ -1160,7 +1287,12 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             {[
               { label: "Xe mình (Ego-TTC)", val: latest?.risk_ego ?? 0, bar: "bg-rose-500", txt: "text-rose-400" },
               { label: "2 xe hội tụ (V2V)", val: latest?.risk_v2v ?? 0, bar: "bg-amber-400", txt: "text-amber-300" },
-              { label: "AI Ngữ cảnh (TSM)", val: latest?.risk_deep ?? 0, bar: "bg-cyan-400", txt: "text-cyan-300" },
+              {
+                label: latest?.risk_ai_v2 != null ? "AI Vật lý+Thị giác (v2)" : "AI Ngữ cảnh (TSM)",
+                val: latest?.risk_deep ?? 0,
+                bar: "bg-cyan-400",
+                txt: "text-cyan-300",
+              },
             ].map((ch) => (
               <div key={ch.label}>
                 <div className="mb-1 flex justify-between">

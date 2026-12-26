@@ -213,7 +213,8 @@ def evaluate_predictions(
     for idx_u in range(len(unique_r)):
         max_t_per_r[idx_u] = np.max(t_sorted[inv == idx_u])
     if len(unique_r) > 1 and unique_r[-1] > 0:
-        mtta = float(np.trapezoid(max_t_per_r, unique_r) / unique_r[-1])
+        _trapz = getattr(np, "trapezoid", None) or np.trapz
+        mtta = float(_trapz(max_t_per_r, unique_r) / unique_r[-1])
     else:
         mtta = 0.0
     metrics["mTTA"] = mtta
