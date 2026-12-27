@@ -295,6 +295,7 @@ class ADASObjectEngine:
         self.prev_brightness: float | None = None
         self.prev_risk_total: float = 0.0
         self.danger_streak: int = 0
+        self.depth_scale: float = 0.55  # Auto-calibrates wide-angle dashcam FOV to Depth-Anything-V2 metric scale
         self.frame_counter: int = 0
         self.last_t: float = -1.0
 
@@ -335,6 +336,7 @@ class ADASObjectEngine:
         self.prev_brightness = None
         self.prev_risk_total = 0.0
         self.danger_streak = 0
+        self.depth_scale = 0.55
         self.frame_counter = 0
         self.last_t = -1.0
         self.fusion_state = None
@@ -366,15 +368,20 @@ class ADASObjectEngine:
         aspect = w_px / max(h_px, 1.0)
         pinhole_m = float(np.clip((0.75 * dist_h + 0.25 * dist_w) if (0.75 <= aspect <= 1.65) else dist_h, 1.5, 145.0))
 
-        # Fuse real Metric 3D Depth (Depth-Anything-V2) when available — immune to occluded height shrinkage!
+        # Fuse auto-calibrated Metric 3D Depth (adapts Depth-Anything-V2 scale to any dashcam FOV!)
         if depth_map is not None and getattr(self, "depth_3d", None) is not None:
-            z_3d, z_iqr = self.depth_3d.sample_box_depth(depth_map, x1, y1, x2, y2, img_w, img_h, cls_id=cls_id)
+            z_raw, z_iqr = self.depth_3d.sample_box_depth(depth_map, x1, y1, x2, y2, img_w, img_h, cls_id=cls_id)
+            not_edge = (x1 > img_w * 0.08) and (x2 < img_w * 0.92) and (y2 < img_h * 0.94)
+            if (not is_occluded) and not_edge and cls_id in (2, 5, 7) and 4.0 <= pinhole_m <= 38.0 and z_raw > 2.0:
+                ratio = float(np.clip(pinhole_m / z_raw, 0.30, 1.35))
+                self.depth_scale = 0.08 * ratio + 0.92 * self.depth_scale
+            z_3d = float(np.clip(z_raw * getattr(self, "depth_scale", 0.55), 1.5, 130.0))
             if is_occluded:
                 dist_m = z_3d
-            elif z_iqr < max(6.5, 0.40 * z_3d):
-                dist_m = 0.85 * z_3d + 0.15 * pinhole_m
+            elif z_iqr < max(6.5, 0.40 * z_raw):
+                dist_m = 0.72 * z_3d + 0.28 * pinhole_m
             else:
-                dist_m = 0.65 * z_3d + 0.35 * pinhole_m
+                dist_m = 0.50 * z_3d + 0.50 * pinhole_m
             dist_m = float(np.clip(dist_m, 1.5, 140.0))
         else:
             dist_m = pinhole_m
@@ -774,41 +781,55 @@ class ADASObjectEngine:
                 if kin["az_m"] < -1.0:
                     max_decel_rel = max(max_decel_rel, -kin["az_m"])
 
-                # Require real closing speed (prevents stationary/creeping false alarms!)
-                real_closing = (closing_v >= 1.8) or (exp_rate >= 0.18 and closing_v >= 1.0)
+                # Require BOTH distance reduction AND visual looming agreement (prevents turn parallax from faking 78 km/h!)
+                # During a sharp turn, depth parallax shifts without the car actually looming larger on screen.
+                visual_looming = exp_rate >= (0.14 if abs(ego_yaw) >= 0.22 else 0.09)
+                real_closing = (
+                    (closing_v >= 2.2 and visual_looming)
+                    or (exp_rate >= 0.20 and closing_v >= 1.2)
+                    or (st.brake_cue >= 0.50 and closing_v >= 1.8 and exp_rate >= 0.06)
+                )
                 if real_closing:
                     ttc_kin = _solve_accel_ttc(obs.dist_m, kin["vz_m"], kin["az_m"])
-                    ttc_opt = (1.0 / exp_rate) if exp_rate > 0.15 else None
+                    ttc_opt = (1.0 / exp_rate) if exp_rate > 0.14 else None
                     if ttc_opt is not None and ttc_kin is not None:
-                        ttc_i = float(np.clip(0.50 * ttc_opt + 0.50 * ttc_kin, 0.12, 7.0))
-                    elif ttc_kin is not None:
-                        ttc_i = float(np.clip(ttc_kin, 0.12, 7.0))
-                    elif ttc_opt is not None and closing_v >= 1.4:
+                        ttc_i = float(np.clip(0.55 * ttc_opt + 0.45 * ttc_kin, 0.12, 7.0))
+                    elif ttc_opt is not None:
                         ttc_i = float(np.clip(ttc_opt, 0.12, 7.0))
+                    elif ttc_kin is not None and visual_looming:
+                        ttc_i = float(np.clip(ttc_kin, 0.12, 7.0))
 
-                if ttc_i is not None and (braking_ratio >= 0.35 or ttc_i <= 2.4 * weather_mult):
+                if ttc_i is not None and (braking_ratio >= 0.38 or ttc_i <= 2.3 * weather_mult):
                     per_track_ttc[tid] = ttc_i
                     min_ttc_ego = min(min_ttc_ego, ttc_i)
-                    brake_boost = 0.11 * st.brake_cue + (0.08 if kin["az_m"] < -2.5 else 0.0)
-                    t_danger = 1.35 * weather_mult
-                    t_caution = 2.55 * weather_mult
-                    creep_cap = 0.58 if (ego_speed < 3.5 and closing_v < 2.8) else 0.96
+                    brake_boost = 0.12 * st.brake_cue + (0.09 if kin["az_m"] < -2.5 else 0.0)
+                    t_danger = 1.30 * weather_mult
+                    t_caution = 2.45 * weather_mult
+                    # Slow follow / turning (< 18 km/h) with moderate closing -> cap to Caution unless looming hard!
+                    creep_cap = 0.56 if (ego_speed < 4.8 and (closing_v < 3.5 or exp_rate < 0.22)) else 0.96
                     if ttc_i <= t_danger and braking_ratio >= 0.55:
                         r_d = min(creep_cap, float(np.clip(0.84 + brake_boost, 0.84, 0.96)))
                         if r_d > risk_i:
                             risk_i = r_d
                             tag_i = "PHANH GẤP" if st.brake_cue >= 0.45 else "TTC NGUY HIỂM"
-                            reason_i = f"{label_vi} #{tid} lao sát / phanh gấp (TTC {ttc_i:.1f}s, {closing_v*3.6:.0f} km/h)"
+                            reason_i = f"{label_vi} #{tid} phanh gấp / thu hẹp nhanh (TTC {ttc_i:.1f}s, {closing_v*3.6:.0f} km/h)"
                     elif ttc_i <= t_caution:
                         r_mid = min(creep_cap, float(np.clip(0.46 + 0.34 * (t_caution - ttc_i) / max(t_caution - t_danger, 0.3) + brake_boost, 0.46, 0.84)))
                         if r_mid > risk_i:
                             risk_i = r_mid
                             tag_i = "PHANH" if st.brake_cue >= 0.45 else "THU HẸP"
-                            reason_i = f"{label_vi} #{tid} giảm tốc nhanh (TTC {ttc_i:.1f}s, {obs.dist_m:.0f}m)"
+                            reason_i = f"{label_vi} #{tid} giảm tốc đột ngột (TTC {ttc_i:.1f}s, {obs.dist_m:.0f}m)"
 
-                # Scenario 3: Oncoming head-on vehicle (world-ground velocity negative toward us!)
-                if in_ego_lane and vz_world < -2.2 and closing_v >= 10.0 and obs.dist_m <= 55.0:
-                    onc = float(np.clip((closing_v - 8.0) / 14.0, 0.50, 1.0))
+                # Scenario 3: Oncoming head-on vehicle (MUST loom rapidly on screen exp_rate >= 0.28 + not turning sharply!)
+                if (
+                    in_ego_lane
+                    and vz_world < -3.0
+                    and closing_v >= 11.0
+                    and exp_rate >= 0.28
+                    and abs(ego_yaw) < 0.45
+                    and obs.dist_m <= 50.0
+                ):
+                    onc = float(np.clip((closing_v - 9.0) / 14.0, 0.50, 1.0))
                     max_oncoming_score = max(max_oncoming_score, onc)
                     if 0.92 > risk_i:
                         risk_i = 0.92
@@ -1263,12 +1284,13 @@ class ADASObjectEngine:
             risk_total = float(np.clip(max(self.ema_ego, self.ema_v2v, weighted_deep, max_chain_risk), 0.0, 0.99))
             deep_display = float(self.ema_deep)
 
-        # Lock 2: Unified Kinetic Energy Gate (kills parking lot / red-light / slow-crowd FPs across BOTH AI & Physics!)
-        # If ego is slow/stopped (< 12 km/h) AND nothing fast is charging toward us -> physically zero collision energy!
-        is_ego_slow = ego_speed < 3.4
+        # Lock 2: Unified Kinetic Energy Gate (kills parking lot / red-light / slow-turn following FPs across AI & Physics!)
+        # If ego is slow (< 16 km/h) AND nothing is genuinely looming/braking hard toward us -> SAFE!
+        is_ego_slow = ego_speed < 4.5
         has_fast_threat = (
-            (max_closing_ego >= 4.2)
-            or (max_exp_rate >= 0.26 and max_closing_ego >= 2.8)
+            (max_closing_ego >= 4.2 and max_exp_rate >= 0.16)
+            or (max_exp_rate >= 0.28 and max_closing_ego >= 2.8)
+            or (max_brake_cue >= 0.55 and max_closing_ego >= 2.6 and max_exp_rate >= 0.12)
             or (max_oncoming_score >= 0.5)
             or (max_cross_risk >= 0.65)
             or (max_v2v_risk >= 0.68)

@@ -270,6 +270,7 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
     eng.prev_brightness = None
     eng.prev_risk_total = 0.0
     eng.danger_streak = 0
+    eng.depth_scale = 0.55
     eng.frame_counter = 0
     eng.last_t = -1.0
 
@@ -354,7 +355,36 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
     out = eng.step_frame(blank, t_sec=0.0, enable_deep_fusion=False)
     assert any(tr["tag"] == "KHUẤT LAO RA" for tr in out["tracks"]) and out["level"] >= 1, f"Pop-out missed: {out}"
 
-    print("[PASS] All 12-scenario & 4-lock gates (3D lane, kinetic lock, T-bone, pop-out, cut-in) verified.")
+    # 7. Slow 13 km/h sharp turn following closely behind a steady car (no looming!) -> SAFE!
+    eng.reset()
+    def _turn_env(frame_bgr, t_sec, det_boxes):
+        return {
+            "cam_dx": 18.0, "cam_dy": 0.0, "ego_yaw_rad_s": -0.48,
+            "ego_speed_mps": 3.6, "ego_kmh": 13.0, "ego_accel_mps2": 0.0,
+            "brightness": 0.45, "night_score": 0.0, "glare_score": 0.0, "fog_rain_score": 0.0,
+            "time_tag": "Ban ngày", "weather_tag": "Quang đãng", "road_tag": "Đô thị",
+        }
+    eng.env_est.step = _turn_env  # type: ignore[method-assign]
+    for step in range(6):
+        dets = [box_for(2, 0.2, 8.0 - 0.05 * step)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert out["level"] == 0 and out["kinetic_locked"] is True, f"Slow 13km/h turn follow false alarm: {out}"
+
+    # 8. Pure horizontal camera turn on textured road must NOT inflate EgoMotionAndEnvEstimator speed!
+    import cv2
+    turn_est = EgoMotionAndEnvEstimator()
+    turn_est.ego_speed_mps = 3.5
+    rng_t = np.random.default_rng(11)
+    tex = rng_t.integers(40, 210, size=(360, 640, 3), dtype=np.uint8)
+    tex = cv2.GaussianBlur(tex, (3, 3), 0)
+    turn_est.step(tex, 0.0, [])
+    for k in range(1, 6):
+        shifted = np.roll(tex, shift=12 * k, axis=1)  # Pure horizontal pan (turning steering wheel, 0 forward shift!)
+        ev = turn_est.step(shifted, k * 0.2, [])
+    assert ev["ego_kmh"] < 15.0, f"Pure horizontal turn falsely inflated ego_kmh to {ev['ego_kmh']}"
+
+    print("[PASS] All 12-scenario & 4-lock gates (3D lane, kinetic lock, T-bone, pop-out, cut-in, slow turn) verified.")
 
 
 if __name__ == "__main__":

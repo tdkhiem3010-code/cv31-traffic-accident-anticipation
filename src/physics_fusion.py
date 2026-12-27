@@ -247,28 +247,30 @@ class EgoMotionAndEnvEstimator:
                     raw_yaw = (-med_dx / max(sw, 1)) * 1.83 / dt
                     self.ego_yaw_rad_s = 0.45 * float(np.clip(raw_yaw, -1.2, 1.2)) + 0.55 * self.ego_yaw_rad_s
 
-                    # Ego forward speed proxy from radial expansion on lower ground plane (y > 0.52 H)
-                    ground = p0[:, 1] >= sh * 0.52
+                    # Turn-immune forward ego speed from PURE VERTICAL downward road flow below horizon!
+                    # Horizontal yaw rotation creates large dx (NOT downward dy), so using pure vertical dy / (y - vp_y)
+                    # prevents sharp 13 km/h turns from falsely reading 55+ km/h!
+                    vp_y = sh * 0.46
+                    ground = p0[:, 1] >= sh * 0.56
                     if np.sum(ground) >= 4:
                         gp0 = p0[ground]
                         gp1 = p1[ground]
-                        # Subtract camera rotation shift first
-                        flow_g = (gp1 - gp0) - np.array([med_dx, med_dy])
-                        # Vector from vanishing point (sw*0.5, sh*0.46)
-                        vp = np.array([sw * 0.5, sh * 0.46])
-                        r_vec = gp0 - vp
-                        r_norm = np.linalg.norm(r_vec, axis=1) + 1e-3
-                        # Outward radial flow rate (1/s) proportional to v_ego / depth
-                        radial_rate = np.sum(flow_g * r_vec, axis=1) / (r_norm * r_norm) / dt
-                        pos_rates = radial_rate[radial_rate > -0.15]
-                        if len(pos_rates) >= 3:
-                            med_rad = float(np.clip(np.median(pos_rates), 0.0, 2.2))
-                            # Empirical monocular dashcam calibration: radial_rate 0.35/s ~ 12 m/s (~43 km/h)
-                            est_speed = float(np.clip(med_rad * 32.0, 0.0, 38.0))
-                            self.prev_speed_mps = self.ego_speed_mps
-                            self.ego_speed_mps = 0.30 * est_speed + 0.70 * self.ego_speed_mps
-                            raw_acc = (self.ego_speed_mps - self.prev_speed_mps) / dt
-                            self.ego_accel_mps2 = 0.35 * float(np.clip(raw_acc, -9.0, 6.0)) + 0.65 * self.ego_accel_mps2
+                        dy_g = (gp1[:, 1] - gp0[:, 1]) - med_dy
+                        y_below = np.maximum(gp0[:, 1] - vp_y, 10.0)
+                        # Keep ALL ground points (including <= 0!) so median isn't biased upward during turns
+                        vert_rates = (dy_g / y_below) / dt
+                        med_vert = float(np.clip(np.median(vert_rates), 0.0, 2.5))
+                        # During sharp turns (|yaw| > 0.25), residual pitch/fisheye roll adds slight dy bias -> damp gently
+                        turn_damp = 1.0 / (1.0 + 1.4 * max(0.0, abs(self.ego_yaw_rad_s) - 0.18))
+                        # Calibrated for average road patch depth ~9.5m (vert_rate 0.38/s -> ~3.6 m/s = 13 km/h)
+                        est_speed = float(np.clip(med_vert * 11.5 * turn_damp, 0.0, 36.0))
+                        self.prev_speed_mps = self.ego_speed_mps
+                        self.ego_speed_mps = 0.35 * est_speed + 0.65 * self.ego_speed_mps
+                        raw_acc = (self.ego_speed_mps - self.prev_speed_mps) / dt
+                        self.ego_accel_mps2 = 0.35 * float(np.clip(raw_acc, -9.0, 6.0)) + 0.65 * self.ego_accel_mps2
+                    else:
+                        # No ground flow visible -> gently decay speed instead of freezing high
+                        self.ego_speed_mps *= 0.92
 
         self.cam_dx = cam_dx_full
         self.cam_dy = cam_dy_full

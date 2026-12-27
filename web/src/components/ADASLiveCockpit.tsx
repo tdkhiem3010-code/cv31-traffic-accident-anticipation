@@ -294,25 +294,11 @@ function drawADASHud(
     ctx.restore();
   }
 
-  // 2. Motion Trails & Smooth Curved 2nd-Order 1.2s Trajectory Paths
+  // 2. Clean Predicted Future Trajectory Vectors (removed cluttered past screen-pan spaghetti trails!)
   if (showTrails) {
     for (const tr of frame.tracks) {
-      const color =
-        tr.status === "danger" ? "#ef4444" : tr.status === "caution" ? "#f59e0b" : "#38bdf8";
-
-      if (tr.trail.length >= 2) {
-        ctx.save();
-        ctx.beginPath();
-        tr.trail.forEach(([tx, ty], i) => {
-          if (i === 0) ctx.moveTo(px(tx), py(ty));
-          else ctx.lineTo(px(tx), py(ty));
-        });
-        ctx.strokeStyle = color;
-        ctx.globalAlpha = 0.6;
-        ctx.lineWidth = 1.8 * dpr;
-        ctx.stroke();
-        ctx.restore();
-      }
+      // Only show clean forward direction arrow on caution/danger vehicles or clearly moving nearby objects
+      if (tr.status === "safe" && tr.dist_m > 35) continue;
 
       const curvePts =
         tr.pred_curve && tr.pred_curve.length >= 2
@@ -330,13 +316,15 @@ function drawADASHud(
         const xEnd = px(lastPt[0]);
         const yEnd = py(lastPt[1]);
         const len = Math.hypot(xEnd - x0, yEnd - y0);
-        if (len > 8 * dpr) {
+        // Clamp visual arrow length so camera panning never draws ugly screen-wide lines
+        if (len > 10 * dpr && len < 140 * dpr) {
           const strokeCol =
             tr.status === "danger" ? "#f87171" : tr.status === "caution" ? "#fbbf24" : "#38bdf8";
           ctx.save();
           ctx.strokeStyle = strokeCol;
           ctx.fillStyle = strokeCol;
-          ctx.lineWidth = (tr.status === "safe" ? 1.6 : 2.2) * dpr;
+          ctx.globalAlpha = tr.status === "safe" ? 0.55 : 0.92;
+          ctx.lineWidth = (tr.status === "safe" ? 1.5 : 2.2) * dpr;
           ctx.setLineDash([4 * dpr, 3 * dpr]);
           ctx.beginPath();
           ctx.moveTo(x0, y0);
@@ -1335,7 +1323,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
                   </label>
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={showTrails} onChange={(e) => setShowTrails(e.target.checked)} className="accent-cyan-400" />
-                    Quỹ đạo cong bậc 2 (1.2s)
+                    Mũi tên hướng đi dự báo (1.2s)
                   </label>
                 </div>
 
