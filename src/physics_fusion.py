@@ -262,8 +262,8 @@ class EgoMotionAndEnvEstimator:
                         med_vert = float(np.clip(np.median(vert_rates), 0.0, 2.5))
                         # During sharp turns (|yaw| > 0.25), residual pitch/fisheye roll adds slight dy bias -> damp gently
                         turn_damp = 1.0 / (1.0 + 1.4 * max(0.0, abs(self.ego_yaw_rad_s) - 0.18))
-                        # Calibrated for average road patch depth ~9.5m (vert_rate 0.38/s -> ~3.6 m/s = 13 km/h)
-                        est_speed = float(np.clip(med_vert * 11.5 * turn_damp, 0.0, 36.0))
+                        # Calibrated for highway & urban asphalt (vert_rate 0.55/s -> ~11.5 m/s = 41 km/h; pure pan dy=0 -> 0 km/h)
+                        est_speed = float(np.clip(med_vert * 21.0 * turn_damp, 0.0, 36.0))
                         self.prev_speed_mps = self.ego_speed_mps
                         self.ego_speed_mps = 0.35 * est_speed + 0.65 * self.ego_speed_mps
                         raw_acc = (self.ego_speed_mps - self.prev_speed_mps) / dt
@@ -389,14 +389,14 @@ def merge_full_and_horizon_detections(
 
 
 def build_curved_corridor_polygon(ego_yaw_rad_s: float) -> list[list[float]]:
-    """Return normalized 8-point curved ego-lane corridor polygon bending with steering/yaw."""
+    """Return normalized 8-point extended curved ego-lane corridor reaching far down the road for early cut-ins."""
     # Bend top horizon center proportionally to estimated steering rate
     bend = float(np.clip(ego_yaw_rad_s * 0.16, -0.14, 0.14))
     left_pts = []
     right_pts = []
     for f in (0.0, 0.35, 0.70, 1.0):
-        y = 0.98 - f * 0.44  # 0.98 bottom -> 0.54 horizon
-        half_w = 0.22 * (1.0 - f) + 0.065 * f
+        y = 0.98 - f * 0.54  # 0.98 bottom -> 0.44 deep horizon reach (~65-75m ahead!)
+        half_w = 0.24 * (1.0 - f) + 0.048 * f
         cx = 0.50 + bend * (f * f)
         left_pts.append([round(float(np.clip(cx - half_w, 0.02, 0.98)), 4), round(y, 4)])
         right_pts.append([round(float(np.clip(cx + half_w, 0.02, 0.98)), 4), round(y, 4)])

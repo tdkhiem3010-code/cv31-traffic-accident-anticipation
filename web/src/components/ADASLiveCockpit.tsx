@@ -11,6 +11,8 @@ import {
   CloudRain,
   Compass,
   Cpu,
+  Eye,
+  EyeOff,
   FileVideo,
   Gauge,
   Layers,
@@ -160,6 +162,7 @@ function drawADASHud(
   canvas: HTMLCanvasElement,
   video: HTMLVideoElement,
   frame: ADASFramePayload | null,
+  showOverlays: boolean,
   showCorridor: boolean,
   showTrails: boolean,
   depthImg: HTMLImageElement | null = null
@@ -182,7 +185,7 @@ function drawADASHud(
   const px = (nx: number) => offX + nx * drawW;
   const py = (ny: number) => offY + ny * drawH;
 
-  // 0. Optional Metric 3D Depth Heatmap Overlay (Depth-Anything-V2)
+  // 0. Optional Metric 3D Depth Heatmap Overlay (works independently whenever 3D Depth button is enabled)
   if (depthImg && depthImg.complete && depthImg.naturalWidth > 0) {
     ctx.save();
     ctx.globalAlpha = 0.50;
@@ -210,6 +213,9 @@ function drawADASHud(
     ctx.fillText("50m", lx + lw - 28 * dpr, ly + 14.5 * dpr);
     ctx.restore();
   }
+
+  // Clean Alert-Only Mode: hide all vehicle boxes, corridor, arrows, V2V lines & obstacle boxes (keep warning banner & siren!)
+  if (!showOverlays) return;
 
   // 0B. Scenario 12: Unknown 3D Depth Obstacle Box (non-YOLO obstacle protruding in ego corridor)
   if (frame.unknown_obstacle?.bbox) {
@@ -255,10 +261,10 @@ function drawADASHud(
       frame.corridor_poly && frame.corridor_poly.length >= 4
         ? frame.corridor_poly
         : ([
-            [0.28, 0.98],
-            [0.43, 0.56],
-            [0.57, 0.56],
-            [0.72, 0.98],
+            [0.26, 0.98],
+            [0.452, 0.44],
+            [0.548, 0.44],
+            [0.74, 0.98],
           ] as [number, number][]);
 
     ctx.save();
@@ -480,6 +486,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
 
   const [deepFusion, setDeepFusion] = useState<boolean>(true);
   const [farScan, setFarScan] = useState<boolean>(true);
+  const [showOverlays, setShowOverlays] = useState<boolean>(false);
   const [showDepth, setShowDepth] = useState<boolean>(false);
   const [showCorridor, setShowCorridor] = useState<boolean>(true);
   const [showTrails, setShowTrails] = useState<boolean>(true);
@@ -539,15 +546,15 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
       }
       img.onload = () => {
         if (overlayCanvasRef.current && videoRef.current) {
-          drawADASHud(overlayCanvasRef.current, videoRef.current, latest, showCorridor, showTrails, img);
+          drawADASHud(overlayCanvasRef.current, videoRef.current, latest, showOverlays, showCorridor, showTrails, img);
         }
       };
       img.src = `data:image/jpeg;base64,${latest.depth_b64}`;
-      drawADASHud(canvas, video, latest, showCorridor, showTrails, img.complete ? img : null);
+      drawADASHud(canvas, video, latest, showOverlays, showCorridor, showTrails, img.complete ? img : null);
     } else {
-      drawADASHud(canvas, video, latest, showCorridor, showTrails, null);
+      drawADASHud(canvas, video, latest, showOverlays, showCorridor, showTrails, null);
     }
-  }, [latest, showCorridor, showTrails, showDepth]);
+  }, [latest, showOverlays, showCorridor, showTrails, showDepth]);
 
   useEffect(() => {
     const ws = wsRef.current;
@@ -655,7 +662,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
     setAlertsLog([]);
     lastAlertLevelRef.current = 0;
     if (overlayCanvasRef.current && videoRef.current) {
-      drawADASHud(overlayCanvasRef.current, videoRef.current, null, showCorridor, showTrails);
+      drawADASHud(overlayCanvasRef.current, videoRef.current, null, showOverlays, showCorridor, showTrails);
     }
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "reset" }));
@@ -945,6 +952,29 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
                 <Car className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
                 {latest ? `${latest.n_vehicles} xe · ${latest.latency_ms.toFixed(0)} ms` : "0 xe · -- ms"}
               </span>
+              <button
+                type="button"
+                onClick={() => setShowOverlays((v) => !v)}
+                aria-pressed={showOverlays}
+                title={
+                  showOverlays
+                    ? "Đang bật khung xe, làn đường & hướng đi AI (bấm để ẩn toàn bộ)"
+                    : "Đang ẩn khung xe & hướng đi — chỉ hiện cảnh báo nguy hiểm (bấm để bật lại)"
+                }
+                aria-label={showOverlays ? "Ẩn toàn bộ khung và mũi tên AI" : "Bật toàn bộ khung xe và hướng đi AI"}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                  showOverlays
+                    ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-200"
+                    : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                }`}
+              >
+                {showOverlays ? (
+                  <Eye className="h-3.5 w-3.5 text-cyan-300" aria-hidden="true" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">{showOverlays ? "HUD bật" : "HUD tắt"}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowDepth((d) => !d)}
@@ -1305,6 +1335,10 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
             {showAdvanced && (
               <div className="mt-2.5 space-y-3 text-xs">
                 <div className="space-y-1.5">
+                  <label className="flex items-center gap-2 font-medium text-cyan-200 cursor-pointer">
+                    <input type="checkbox" checked={showOverlays} onChange={(e) => setShowOverlays(e.target.checked)} className="accent-cyan-400" />
+                    Hiển thị khung xe &amp; lớp AI (HUD)
+                  </label>
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input type="checkbox" checked={deepFusion} onChange={(e) => setDeepFusion(e.target.checked)} className="accent-cyan-400" />
                     AI Hợp nhất Vật lý + Thị giác (v2)

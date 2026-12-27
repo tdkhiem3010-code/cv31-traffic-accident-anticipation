@@ -384,7 +384,28 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
         ev = turn_est.step(shifted, k * 0.2, [])
     assert ev["ego_kmh"] < 15.0, f"Pure horizontal turn falsely inflated ego_kmh to {ev['ego_kmh']}"
 
-    print("[PASS] All 12-scenario & 4-lock gates (3D lane, kinetic lock, T-bone, pop-out, cut-in, slow turn) verified.")
+    # 9. Extended ego-lane corridor (y=0.44) + far-range (38m) & smooth-asphalt cut-in unlock!
+    eng.reset()
+    set_ego_speed(11.0)
+    for step in range(5):
+        dets = [box_for(2, 3.8 - 0.35 * step, 38.0 - 0.3 * step)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    min_corridor_y = min(pt[1] for pt in out["corridor_poly"])
+    assert min_corridor_y <= 0.45, f"Corridor not extended far enough: min_y={min_corridor_y}"
+    assert any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"]) and out["level"] >= 1, f"Far 38m cut-in missed: {out}"
+
+    eng.reset()
+    set_ego_speed(2.2)  # Under-estimated ego speed on smooth highway asphalt (~8 km/h)
+    for step in range(4):
+        dets = [box_for(2, 3.3 - 0.40 * step, 14.0 - 0.15 * step)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
+    assert out["kinetic_locked"] is False and any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"]), (
+        f"Cut-in falsely silenced by Lock 2 at low estimated ego speed: {out}"
+    )
+
+    print("[PASS] All 12-scenario & 4-lock gates (3D lane, kinetic lock, T-bone, pop-out, extended cut-in, slow turn) verified.")
 
 
 if __name__ == "__main__":

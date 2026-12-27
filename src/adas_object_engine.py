@@ -734,27 +734,27 @@ class ADASObjectEngine:
             closing_v = -kin["vz_m"]
             vz_world = kin["vz_m"] + ego_speed
 
-            # Verify consistent inward lateral motion over >= 3 hits (eliminates 1-frame box-width jitter!)
+            # Verify consistent inward lateral motion (longer 1.6s lookahead catches sudden cut-ins earlier & farther!)
             hist_inward_v = 0.0
-            if len(st.history) >= 3:
-                h_old = st.history[-3]
+            if len(st.history) >= 2:
+                h_old = st.history[-3] if len(st.history) >= 3 else st.history[-2]
                 h_dt = max(0.08, obs.t - h_old.t)
                 hist_vx = (obs.x_m - h_old.x_m) / h_dt
                 hist_inward_v = (-hist_vx if rel_x_lane > 0 else hist_vx)
             inward_vx = (-kin["vx_m"] if rel_x_lane > 0 else kin["vx_m"])
-            # Ego-speed-scaled cut-in threshold: faster ego -> sharper cut-in detection!
-            min_cutin_v = 0.85 if st.cls_id in (0, 1) else (1.05 if ego_speed >= 7.0 else 1.30)
-            pred_rel_x_12 = rel_x_lane + kin["vx_m"] * 1.2
-            pred_inner_edge_12 = abs(pred_rel_x_12) - veh_half_w
+            min_cutin_v = 0.75 if st.cls_id in (0, 1) else (0.85 if ego_speed >= 5.0 else 1.05)
+            pred_rel_x_16 = rel_x_lane + kin["vx_m"] * 1.6
+            pred_inner_edge_16 = abs(pred_rel_x_16) - veh_half_w
+            min_hits_cutin = 2 if obs.dist_m <= 26.0 else 3
 
-            # Genuine lane violation / sudden cut-in or pedestrian crossing into our ego path
+            # Genuine lane violation / sudden cut-in or pedestrian crossing into our extended ego path
             entering_ego_lane = (
                 (not in_ego_lane)
-                and (st.hits >= 3)
-                and (abs(rel_x_lane) <= 5.8)
-                and (pred_inner_edge_12 <= 0.82)
+                and (st.hits >= min_hits_cutin)
+                and (abs(rel_x_lane) <= 6.5)
+                and (pred_inner_edge_16 <= 0.90)
                 and (inward_vx >= min_cutin_v)
-                and (hist_inward_v >= 0.45 * min_cutin_v)
+                and (hist_inward_v >= 0.35 * min_cutin_v)
             )
 
             not_clipped = (obs.y2 < img_h * 0.96) and (obs.x1 > img_w * 0.02) and (obs.x2 < img_w * 0.98)
@@ -887,17 +887,23 @@ class ADASObjectEngine:
                     tag_i = "QUÁ SÁT"
                     reason_i = f"{label_vi} #{tid} quá sát & đang lao tới ({obs.dist_m:.1f}m, {closing_v*3.6:.0f} km/h)"
 
-            # 4D. Scenarios 5 & 6: Ego-Speed-Scaled Sudden Cut-In / Vulnerable Road User Crossing
-            can_conflict_long = (closing_v >= -1.2) or (obs.dist_m <= 14.0) or bool(info["vulnerable"]) or (ego_speed >= 9.0 and obs.dist_m <= 24.0)
-            moving_hazard = (ego_speed >= 2.5) or (closing_v >= 1.5) or bool(info["vulnerable"])
-            if entering_ego_lane and obs.dist_m <= 30.0 and can_conflict_long and moving_hazard:
+            # 4D. Scenarios 5 & 6: Extended-Range Sudden Cut-In (up to 48m) / Vulnerable Road User Crossing
+            can_conflict_long = (
+                (closing_v >= -1.5)
+                or (obs.dist_m <= 20.0)
+                or bool(info["vulnerable"])
+                or (ego_speed >= 6.0 and obs.dist_m <= 42.0)
+            )
+            moving_hazard = (ego_speed >= 1.8) or (closing_v >= 1.2) or bool(info["vulnerable"])
+            if entering_ego_lane and obs.dist_m <= 48.0 and can_conflict_long and moving_hazard:
                 lat_gap_ego = max(0.2, inner_edge_x - 0.72)
                 lat_ttc = lat_gap_ego / max(inward_vx, 0.5)
-                if lat_ttc <= 2.0:
+                if lat_ttc <= 2.4:
                     vuln_bonus = 0.14 if info["vulnerable"] else 0.0
-                    ego_speed_boost = min(0.16, max(0.0, (ego_speed - 6.0) * 0.015))
-                    speed_scale = 1.0 if (ego_speed >= 4.5 or closing_v >= 1.5 or info["vulnerable"]) else 0.80
-                    cut_r = float(np.clip((0.54 + 0.32 * (2.0 - lat_ttc) / 2.0 + vuln_bonus + ego_speed_boost) * speed_scale, 0.48, 0.95))
+                    ego_speed_boost = min(0.18, max(0.0, (ego_speed - 4.5) * 0.016))
+                    dist_bonus = 0.08 if obs.dist_m <= 22.0 else 0.0
+                    speed_scale = 1.0 if (ego_speed >= 3.5 or closing_v >= 1.2 or info["vulnerable"]) else 0.85
+                    cut_r = float(np.clip((0.56 + 0.32 * (2.4 - lat_ttc) / 2.4 + vuln_bonus + ego_speed_boost + dist_bonus) * speed_scale, 0.50, 0.96))
                     max_cutin_score = max(max_cutin_score, cut_r)
                     if info["vulnerable"]:
                         max_vuln_hazard = max(max_vuln_hazard, cut_r)
@@ -1285,12 +1291,13 @@ class ADASObjectEngine:
             deep_display = float(self.ema_deep)
 
         # Lock 2: Unified Kinetic Energy Gate (kills parking lot / red-light / slow-turn following FPs across AI & Physics!)
-        # If ego is slow (< 16 km/h) AND nothing is genuinely looming/braking hard toward us -> SAFE!
-        is_ego_slow = ego_speed < 4.5
+        # Never silences genuine sudden cut-ins (max_cutin_score >= 0.55) or fast-approaching threats!
+        is_ego_slow = (ego_speed < 3.0) or (ego_speed < 4.2 and abs(ego_yaw) >= 0.25)
         has_fast_threat = (
             (max_closing_ego >= 4.2 and max_exp_rate >= 0.16)
             or (max_exp_rate >= 0.28 and max_closing_ego >= 2.8)
             or (max_brake_cue >= 0.55 and max_closing_ego >= 2.6 and max_exp_rate >= 0.12)
+            or (max_cutin_score >= 0.55 and ego_speed >= 1.6)
             or (max_oncoming_score >= 0.5)
             or (max_cross_risk >= 0.65)
             or (max_v2v_risk >= 0.68)
