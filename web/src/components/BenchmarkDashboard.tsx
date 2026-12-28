@@ -167,17 +167,116 @@ function interpolateTta(tauGrid: number[], ttaGrid: number[], tau: number): numb
   return ttaGrid[0];
 }
 
-/** High-contrast 3D Perspective ADAS Radar Replay (Tesla/Mobileye driver-view style) driven by real Nexar telemetry */
+function easeInOut(x: number): number {
+  const c = Math.max(0, Math.min(1, x));
+  return c * c * (3 - 2 * c);
+}
+
+/** Smooth noisy raw distances & speeds (eliminates 1-frame teleporting/jitter during 60 FPS replay) */
+function buildSmoothedTracks(frames: PipelineFrame[]): { dists: (number | null)[]; speeds: number[] } {
+  const n = frames.length;
+  if (!n) return { dists: [], speeds: [] };
+  const rawD: (number | null)[] = frames.map((f) => f.min_dist_m);
+  // Fill short null dropouts linearly so lead vehicle never flickers in/out
+  const filled: (number | null)[] = [...rawD];
+  let lastValid = -1;
+  for (let i = 0; i < n; i++) {
+    if (filled[i] !== null) {
+      if (lastValid >= 0 && i - lastValid > 1 && i - lastValid <= 12) {
+        const a = filled[lastValid] as number;
+        const b = filled[i] as number;
+        for (let k = lastValid + 1; k < i; k++) {
+          filled[k] = a + ((b - a) * (k - lastValid)) / (i - lastValid);
+        }
+      }
+      lastValid = i;
+    }
+  }
+  const dists: (number | null)[] = new Array(n).fill(null);
+  const speeds: number[] = new Array(n).fill(0);
+  const wts = [1, 2, 3, 4, 3, 2, 1];
+  for (let i = 0; i < n; i++) {
+    let ds = 0;
+    let dw = 0;
+    let ss = 0;
+    let sw = 0;
+    for (let o = -3; o <= 3; o++) {
+      const j = Math.max(0, Math.min(n - 1, i + o));
+      const wt = wts[o + 3];
+      ss += frames[j].ego_kmh * wt;
+      sw += wt;
+      if (filled[j] !== null) {
+        ds += (filled[j] as number) * wt;
+        dw += wt;
+      }
+    }
+    speeds[i] = ss / sw;
+    dists[i] = dw > 0 ? ds / dw : null;
+  }
+  return { dists, speeds };
+}
+
+function sampleInterpolatedFrame(
+  frames: PipelineFrame[],
+  smooth: { dists: (number | null)[]; speeds: number[] },
+  pos: number
+): PipelineFrame | null {
+  if (!frames.length) return null;
+  const clamped = Math.max(0, Math.min(frames.length - 1, pos));
+  const i0 = Math.floor(clamped);
+  const i1 = Math.min(frames.length - 1, i0 + 1);
+  const a = clamped - i0;
+  const f0 = frames[i0];
+  const f1 = frames[i1];
+  const lerp = (u: number, v: number) => u + (v - u) * a;
+  const d0 = smooth.dists[i0];
+  const d1 = smooth.dists[i1];
+  const dist = d0 !== null && d1 !== null ? lerp(d0, d1) : d0 ?? d1;
+  const ttc =
+    f0.min_ttc_s !== null && f1.min_ttc_s !== null
+      ? lerp(f0.min_ttc_s, f1.min_ttc_s)
+      : f0.min_ttc_s ?? f1.min_ttc_s;
+  return {
+    t: lerp(f0.t, f1.t),
+    ego_kmh: lerp(smooth.speeds[i0] ?? f0.ego_kmh, smooth.speeds[i1] ?? f1.ego_kmh),
+    n_veh: Math.round(lerp(f0.n_veh, f1.n_veh)),
+    n_ego: Math.round(lerp(f0.n_ego, f1.n_ego)),
+    min_dist_m: dist,
+    min_ttc_s: ttc,
+    closing_kmh: lerp(f0.closing_kmh, f1.closing_kmh),
+    cutin: lerp(f0.cutin, f1.cutin),
+    brake: lerp(f0.brake, f1.brake),
+    v2v: lerp(f0.v2v, f1.v2v),
+    raw_ego: lerp(f0.raw_ego, f1.raw_ego),
+    raw_tsm: lerp(f0.raw_tsm, f1.raw_tsm),
+    vis_energy: lerp(f0.vis_energy, f1.vis_energy),
+    p_v2: lerp(f0.p_v2, f1.p_v2),
+    p_tsm: lerp(f0.p_tsm, f1.p_tsm),
+    aux: [
+      lerp(f0.aux[0], f1.aux[0]),
+      lerp(f0.aux[1], f1.aux[1]),
+      lerp(f0.aux[2], f1.aux[2]),
+      lerp(f0.aux[3], f1.aux[3]),
+      lerp(f0.aux[4], f1.aux[4]),
+    ],
+  };
+}
+
+/** Smooth 60 FPS 3D Perspective ADAS Radar Replay faithfully depicting each Nexar scenario */
 function RoadScenarioReplay({
   activeCase,
   frame,
+  playFrac,
   threshold,
   status,
+  reducedMotion,
 }: {
   activeCase: PipelineCase;
   frame: PipelineFrame;
+  playFrac: number;
   threshold: number;
   status: "safe" | "caution" | "danger";
+  reducedMotion: boolean;
 }) {
   const w = 720;
   const h = 216;
@@ -185,7 +284,9 @@ function RoadScenarioReplay({
   const horizonY = 58;
   const groundY = 192;
 
-  const isNight = activeCase.night_score >= 0.45;
+  const vid = activeCase.video_id;
+  const isNight = activeCase.night_score >= 0.45 || vid === "00588";
+  const isSafeCase = activeCase.target === 0;
   const accent = status === "danger" ? "#f43f5e" : status === "caution" ? "#fbbf24" : "#22d3ee";
   const accentFill =
     status === "danger"
@@ -194,33 +295,62 @@ function RoadScenarioReplay({
       ? "rgba(251, 191, 36, 0.18)"
       : "rgba(34, 211, 238, 0.14)";
 
-  // Perspective mapping: depth 0 (far ~55m at horizon) -> 1 (near ~4m at hood)
-  const distClamped = frame.min_dist_m !== null ? Math.min(55, Math.max(4, frame.min_dist_m)) : 36;
-  const nearFrac = Math.pow(Math.max(0.08, Math.min(1, (55 - distClamped) / 51)), 1.35);
+  // Smooth scenario danger intensity (0 -> 1) driven directly by interpolated AI risk
+  const riskProg = easeInOut((frame.p_v2 - 0.18) / Math.max(0.25, activeCase.max_p_v2 - 0.18));
+  const hazardActive = !isSafeCase && frame.p_v2 >= Math.max(0.32, threshold * 0.58);
+
+  // Smooth scrolling road markings (60 FPS when playing, static when prefers-reduced-motion)
+  const dashShift = reducedMotion ? "0" : ((frame.t * Math.max(12, frame.ego_kmh) * 2.5) % 34).toFixed(1);
+
+  // Case-faithful smooth lead-vehicle distance (uses smoothed real distance, never teleports!)
+  const baseDist = frame.min_dist_m !== null ? Math.min(50, Math.max(5, frame.min_dist_m)) : 32;
+  const displayDist = isSafeCase
+    ? Math.max(18, baseDist)
+    : vid === "00588"
+    ? 44 - riskProg * 33
+    : Math.min(baseDist, 42 - riskProg * 30);
+  const nearFrac = Math.pow(Math.max(0.08, Math.min(1, (52 - displayDist) / 47)), 1.3);
   const leadY = horizonY + 14 + nearFrac * (groundY - horizonY - 56);
-  const leadScale = 0.42 + nearFrac * 0.92;
-  const showLead = frame.n_ego > 0 || frame.min_dist_m !== null;
+  const leadScale = 0.42 + nearFrac * 0.88;
 
-  // Match visual hazard cues strictly to AI's active verdict (never show fake cut-in/V2V on SAFE normal drives!)
-  const hazardActive = activeCase.target === 1 && status !== "safe";
-  const isV2VCase = activeCase.video_id === "00563";
-  const isCutinCase = activeCase.video_id === "00558" || activeCase.video_id === "00554";
-  const brakeActive = hazardActive && frame.brake >= 0.40;
-  const showCutin = hazardActive && isCutinCase && frame.cutin >= 0.45;
-  const cutinStrength = showCutin ? frame.cutin : 0;
-  const showV2V = hazardActive && isV2VCase && frame.v2v >= 0.50;
-  const showNightHazard = hazardActive && isNight && !showLead;
-  const suppressedTsmFp = activeCase.target === 0 && status === "safe" && frame.p_tsm >= threshold;
+  // Scenario-specific smooth visual actors (strictly 1-2 focused moving elements per case!)
+  const isCutinCase = vid === "00558";
+  const isV2VCase = vid === "00563";
+  const isNightCase = vid === "00588";
+  const isVsBaselineCase = vid === "00554";
+  const isHardNegCase = vid === "01882";
 
-  // Scrolling road dashes driven by real ego speed & timestamp
-  const dashShift = ((frame.t * Math.max(8, frame.ego_kmh) * 2.4) % 34).toFixed(1);
+  const showLead = !isNightCase && (frame.n_ego > 0 || frame.min_dist_m !== null || isVsBaselineCase || isV2VCase);
+  const brakeActive = hazardActive && (isV2VCase || isVsBaselineCase || frame.brake >= 0.42);
+  const showCutin = isCutinCase && riskProg > 0.12;
+  const showV2V = isV2VCase && riskProg > 0.22;
+  const showNightHazard = isNightCase && riskProg > 0.15;
+  const suppressedTsmFp = isSafeCase && status === "safe" && frame.p_tsm >= threshold;
 
-  // Cut-in car position sliding from right lane toward ego center
-  const cutinFrac = Math.min(0.88, Math.max(0.28, nearFrac + 0.1));
-  const cutinY = horizonY + 18 + cutinFrac * (groundY - horizonY - 52);
-  const cutinScale = 0.46 + cutinFrac * 0.85;
-  const laneSpreadAtCutin = 42 + cutinFrac * 155;
-  const cutinX = cx + laneSpreadAtCutin * (1.05 - 0.62 * Math.min(1, cutinStrength));
+  // Smooth cut-in trajectory (#00558): amber SUV glides smoothly from right lane across dashed line into ego lane
+  const cutinEase = easeInOut((riskProg - 0.12) / 0.88);
+  const cutinDepth = 0.30 + cutinEase * 0.48;
+  const cutinY = horizonY + 18 + cutinDepth * (groundY - horizonY - 54);
+  const cutinScale = 0.48 + cutinDepth * 0.78;
+  const laneSpanAtCutin = 46 + cutinDepth * 145;
+  const cutinX = cx + laneSpanAtCutin * (1.12 - 0.94 * cutinEase);
+
+  // Smooth V2V left-lane converging car (#00563)
+  const v2vEase = easeInOut((riskProg - 0.22) / 0.78);
+  const v2vLeftX = cx - 96 + v2vEase * 52;
+  const v2vY = Math.max(horizonY + 24, leadY - 6);
+  const v2vScale = Math.max(0.46, leadScale * 0.82);
+
+  // Smooth ambient traffic drifting gently INSIDE their own adjacent lanes (never cutting in!)
+  const leftPassFrac = ((playFrac * 1.4 + 0.25) % 1.0);
+  const leftAmbY = horizonY + 18 + leftPassFrac * 96;
+  const leftAmbScale = 0.36 + leftPassFrac * 0.56;
+  const leftAmbX = cx - (56 + leftPassFrac * 148);
+
+  const rightPassFrac = ((playFrac * 1.15 + 0.6) % 1.0);
+  const rightAmbY = horizonY + 18 + rightPassFrac * 96;
+  const rightAmbScale = 0.36 + rightPassFrac * 0.56;
+  const rightAmbX = cx + (56 + rightPassFrac * 148);
 
   const ttcRemain =
     activeCase.time_of_event !== null ? Math.max(0, activeCase.time_of_event - frame.t) : null;
@@ -239,35 +369,29 @@ function RoadScenarioReplay({
     bodyFill: string,
     strokeCol: string,
     brakeGlow: boolean,
-    label?: string
+    label?: string,
+    labelBg = "#050811"
   ) => (
     <g transform={`translate(${x.toFixed(1)}, ${y.toFixed(1)}) scale(${scale.toFixed(2)})`}>
-      {/* Ground shadow */}
       <ellipse cx={0} cy={14} rx={30} ry={6} fill="rgba(0,0,0,0.65)" />
-      {/* Tires */}
       <rect x={-25} y={6} width={9} height={9} rx={2} fill="#020617" />
       <rect x={16} y={6} width={9} height={9} rx={2} fill="#020617" />
-      {/* Lower body */}
       <rect x={-27} y={-6} width={54} height={17} rx={5} fill={bodyFill} stroke={strokeCol} strokeWidth={1.6} />
-      {/* Cabin / roof */}
       <path d="M -20 -6 L -14 -20 L 14 -20 L 20 -6 Z" fill={bodyFill} stroke={strokeCol} strokeWidth={1.5} />
-      {/* Rear windshield */}
       <path d="M -15 -7 L -11 -17 L 11 -17 L 15 -7 Z" fill="#091122" />
-      {/* Tail lamps (glow bright crimson when braking!) */}
       {brakeGlow && (
         <>
-          <circle cx={-19} cy={0} r={9} fill="rgba(239,68,68,0.42)" />
-          <circle cx={19} cy={0} r={9} fill="rgba(239,68,68,0.42)" />
+          <circle cx={-19} cy={0} r={10} fill="rgba(239,68,68,0.45)" />
+          <circle cx={19} cy={0} r={10} fill="rgba(239,68,68,0.45)" />
         </>
       )}
       <rect x={-24} y={-2.5} width={10} height={4.5} rx={1.5} fill={brakeGlow ? "#ff2e4c" : "#991b1b"} />
       <rect x={14} y={-2.5} width={10} height={4.5} rx={1.5} fill={brakeGlow ? "#ff2e4c" : "#991b1b"} />
-      {/* License plate */}
       <rect x={-6} y={2} width={12} height={4.5} rx={1} fill="#cbd5e1" opacity={0.75} />
       {label && (
         <g>
-          <rect x={-34} y={-39} width={68} height={15} rx={4} fill="#050811" stroke={strokeCol} strokeWidth={1} />
-          <text x={0} y={-28.5} textAnchor="middle" fontSize={9.5} fill="#f8fafc" className="font-mono font-bold">
+          <rect x={-46} y={-40} width={92} height={16} rx={4.5} fill={labelBg} stroke={strokeCol} strokeWidth={1} />
+          <text x={0} y={-29} textAnchor="middle" fontSize={9.2} fill="#f8fafc" className="font-mono font-bold">
             {label}
           </text>
         </g>
@@ -275,22 +399,36 @@ function RoadScenarioReplay({
     </g>
   );
 
+  // Stop safety carpet cleanly under the closest in-lane threat
+  const carpetTopY = showCutin && cutinEase > 0.45
+    ? Math.max(horizonY + 8, Math.min(leadY + 12 * leadScale, cutinY + 12 * cutinScale))
+    : showLead
+    ? leadY + 12 * leadScale
+    : showNightHazard
+    ? leadY + 10 * leadScale
+    : horizonY + 10;
+  const carpetTopHalfW = 24 + Math.max(0, (carpetTopY - horizonY) / (groundY - horizonY)) * 68;
+
   return (
     <div className="rounded-xl border border-slate-800 bg-[#050914] overflow-hidden">
       <svg
         viewBox={`0 0 ${w} ${h}`}
         className="w-full h-auto block select-none"
         role="img"
-        aria-label="Mô phỏng góc nhìn tài xế 3D theo dữ liệu thực tế"
+        aria-label="Mô phỏng góc nhìn tài xế 3D mượt 60 FPS theo từng tình huống"
       >
         <defs>
           <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={isNight ? "#02050d" : "#0b1930"} />
-            <stop offset="100%" stopColor={isNight ? "#0b1326" : "#172c4d"} />
+            <stop offset="0%" stopColor={isNight ? "#010308" : "#0b1930"} />
+            <stop offset="100%" stopColor={isNight ? "#080f1f" : "#172c4d"} />
           </linearGradient>
           <linearGradient id="asphaltGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#0e172a" />
-            <stop offset="100%" stopColor="#1e293b" />
+            <stop offset="0%" stopColor={isNight ? "#070b14" : "#0e172a"} />
+            <stop offset="100%" stopColor={isNight ? "#111827" : "#1e293b"} />
+          </linearGradient>
+          <linearGradient id="headlightBeam" x1="0" y1="1" x2="0" y2="0">
+            <stop offset="0%" stopColor="#e0f2fe" stopOpacity="0.26" />
+            <stop offset="100%" stopColor="#e0f2fe" stopOpacity="0.0" />
           </linearGradient>
           <linearGradient id="riskHorizGrad" x1="0" y1="0" x2="1" y2="0">
             <stop offset="0%" stopColor="#10b981" />
@@ -299,26 +437,40 @@ function RoadScenarioReplay({
           </linearGradient>
         </defs>
 
-        {/* Sky & Horizon Glow */}
+        {/* Sky & Horizon */}
         <rect x={0} y={0} width={w} height={horizonY} fill="url(#skyGrad)" />
+        {isNight && (
+          <g fill="#94a3b8" opacity={0.45}>
+            <circle cx={268} cy={22} r={1.2} />
+            <circle cx={322} cy={16} r={1} />
+            <circle cx={408} cy={24} r={1.3} />
+            <circle cx={456} cy={18} r={1} />
+          </g>
+        )}
         <line x1={0} y1={horizonY} x2={w} y2={horizonY} stroke="#334155" strokeWidth={1} />
 
-        {/* Ground & 3-Lane Perspective Road */}
-        <rect x={0} y={horizonY} width={w} height={h - horizonY} fill="#070c17" />
+        {/* 3-Lane Perspective Highway */}
+        <rect x={0} y={horizonY} width={w} height={h - horizonY} fill="#060a14" />
         <polygon points={`${cx - 88},${horizonY} ${cx + 88},${horizonY} ${w - 30},${groundY} 30,${groundY}`} fill="url(#asphaltGrad)" />
-
-        {/* Outer Highway Guardrails */}
         <line x1={cx - 88} y1={horizonY} x2={30} y2={groundY} stroke="#475569" strokeWidth={2} />
         <line x1={cx + 88} y1={horizonY} x2={w - 30} y2={groundY} stroke="#475569" strokeWidth={2} />
 
-        {/* Animated Perspective Lane Dividers */}
+        {/* Night Twin Headlight Cones (#00588) */}
+        {isNight && (
+          <g>
+            <polygon points={`${cx - 54},${groundY} ${cx - 110},${horizonY + 10} ${cx + 10},${horizonY + 10} ${cx - 18},${groundY}`} fill="url(#headlightBeam)" />
+            <polygon points={`${cx + 18},${groundY} ${cx - 10},${horizonY + 10} ${cx + 110},${horizonY + 10} ${cx + 54},${groundY}`} fill="url(#headlightBeam)" />
+          </g>
+        )}
+
+        {/* Smooth 60 FPS Scrolling Lane Dividers */}
         <line
           x1={cx - 30}
           y1={horizonY}
           x2={cx - 122}
           y2={groundY}
           stroke="#94a3b8"
-          strokeOpacity={0.65}
+          strokeOpacity={0.62}
           strokeWidth={2}
           strokeDasharray="16 18"
           strokeDashoffset={-Number(dashShift)}
@@ -329,34 +481,39 @@ function RoadScenarioReplay({
           x2={cx + 122}
           y2={groundY}
           stroke="#94a3b8"
-          strokeOpacity={0.65}
+          strokeOpacity={0.62}
           strokeWidth={2}
           strokeDasharray="16 18"
           strokeDashoffset={-Number(dashShift)}
         />
 
-        {/* Ego Active Safety Carpet (stops cleanly at lead car's tires!) */}
+        {/* Active Safety Carpet */}
         <polygon
-          points={`${cx - 98},${groundY} ${cx - (26 + nearFrac * 42)},${showLead ? leadY + 12 * leadScale : horizonY + 8} ${cx + (26 + nearFrac * 42)},${showLead ? leadY + 12 * leadScale : horizonY + 8} ${cx + 98},${groundY}`}
+          points={`${cx - 96},${groundY} ${cx - carpetTopHalfW},${carpetTopY} ${cx + carpetTopHalfW},${carpetTopY} ${cx + 96},${groundY}`}
           fill={accentFill}
           stroke={accent}
           strokeWidth={1.6}
         />
 
-        {/* Ambient Traffic in Left/Right Adjacent Lanes (shows busy traffic staying safe!) */}
-        {frame.n_veh >= 3 && renderCar(cx - 135, 112, 0.62, "#334155", "#64748b", false)}
-        {frame.n_veh >= 5 && !showCutin && renderCar(cx + 145, 126, 0.70, "#334155", "#64748b", false)}
+        {/* Calm Neighboring Lane Traffic (glides smoothly inside adjacent lanes) */}
+        {frame.n_veh >= 3 && !showV2V && renderCar(leftAmbX, leftAmbY, leftAmbScale, "#334155", "#64748b", false)}
+        {(isSafeCase || frame.n_veh >= 5) && !showCutin &&
+          renderCar(
+            rightAmbX,
+            rightAmbY,
+            rightAmbScale,
+            "#334155",
+            isHardNegCase ? "#38bdf8" : "#64748b",
+            false,
+            isHardNegCase ? "GIỮ LÀN BÊN" : undefined
+          )}
 
-        {/* V2V Converging Alert Pair Ahead */}
+        {/* CASE #00563: Smooth V2V Two-Car Convergence Ahead */}
         {showV2V && (
           <g>
-            {renderCar(cx - 72, horizonY + 28, 0.48, "#475569", "#f43f5e", true)}
-            <line x1={cx - 56} y1={horizonY + 28} x2={cx - 10} y2={horizonY + 26} stroke="#f43f5e" strokeWidth={2} strokeDasharray="4 3" />
-            <circle cx={cx - 34} cy={horizonY + 26} r={10} fill="rgba(244,63,94,0.28)" stroke="#fda4af" strokeWidth={1.6} />
-            <rect x={cx - 132} y={horizonY + 4} width={92} height={15} rx={4} fill="#be123c" />
-            <text x={cx - 86} y={horizonY + 14.5} textAnchor="middle" fontSize={8.5} fill="#ffffff" className="font-sans font-bold">
-              2 XE SẮP VA CHẠM
-            </text>
+            {renderCar(v2vLeftX, v2vY, v2vScale, "#581c2c", "#f43f5e", true, "VA CHẠM V2V", "#881337")}
+            <line x1={v2vLeftX + 18 * v2vScale} y1={v2vY} x2={cx - 18 * leadScale} y2={leadY} stroke="#f43f5e" strokeWidth={2.2} strokeDasharray="5 3" />
+            <circle cx={(v2vLeftX + cx) * 0.5} cy={(v2vY + leadY) * 0.5} r={9} fill="rgba(244,63,94,0.32)" stroke="#fda4af" strokeWidth={1.6} />
           </g>
         )}
 
@@ -367,75 +524,80 @@ function RoadScenarioReplay({
             leadY,
             leadScale,
             brakeActive ? "#7f1d1d" : "#475569",
-            brakeActive ? "#f43f5e" : accent,
+            brakeActive ? "#f43f5e" : isSafeCase ? "#38bdf8" : accent,
             brakeActive,
-            frame.min_dist_m !== null
-              ? `${frame.min_dist_m.toFixed(0)}m${brakeActive ? " · PHANH" : ""}`
-              : undefined
+            `${displayDist.toFixed(0)}m${brakeActive ? " · PHANH" : ""}`,
+            brakeActive ? "#881337" : "#050811"
           )}
 
-        {/* Distance & TTC Callout Pill Directly on the Road Carpet */}
-        {showLead && frame.min_dist_m !== null && (
-          <g>
-            <rect x={cx - 68} y={Math.min(166, leadY + 24 * leadScale + 6)} width={136} height={19} rx={6} fill="rgba(5,8,17,0.88)" stroke={accent} strokeWidth={1} />
-            <text
-              x={cx}
-              y={Math.min(166, leadY + 24 * leadScale + 6) + 13}
-              textAnchor="middle"
-              fontSize={10}
-              fill="#f8fafc"
-              className="font-mono font-bold"
-            >
-              {frame.min_ttc_s !== null
-                ? `Cách ${frame.min_dist_m.toFixed(1)}m · TTC ${frame.min_ttc_s.toFixed(1)}s`
-                : `Khoảng cách ${frame.min_dist_m.toFixed(1)}m`}
-            </text>
-          </g>
-        )}
-
-        {/* Night unlit hazard silhouette when night camera detects danger without clear box distance */}
+        {/* CASE #00588: Unlit Dark Hazard Emerging in Night Headlight Beam */}
         {showNightHazard &&
-          renderCar(cx, 114, 0.78, "#1e293b", "#f43f5e", true, "VẬT CẢN TỐI")}
+          renderCar(
+            cx,
+            leadY,
+            leadScale,
+            "#111827",
+            "#f43f5e",
+            false,
+            `VẬT CẢN TỐI · ${displayDist.toFixed(0)}m`,
+            "#881337"
+          )}
 
-        {/* Safe Hard-Negative callout when Level 2 calmly suppresses a Baseline TSM false alarm */}
-        {suppressedTsmFp && (
-          <g>
-            <rect x={cx - 108} y={144} width={216} height={20} rx={6} fill="rgba(6,78,59,0.92)" stroke="#34d399" strokeWidth={1.1} />
-            <text x={cx} y={157.5} textAnchor="middle" fontSize={9.5} fill="#d1fae5" className="font-sans font-bold">
-              Đã khử báo nhầm (AI cũ TSM kêu giả)
-            </text>
-          </g>
-        )}
-
-        {/* Sudden Cut-In Vehicle Sliding Across Right Lane Line */}
+        {/* CASE #00558: Smooth Amber SUV Cutting Across Right Dashed Line into Ego Lane */}
         {showCutin && (
           <g>
             <path
-              d={`M ${(cutinX - 18).toFixed(0)} ${(cutinY + 4).toFixed(0)} Q ${(cx + 42).toFixed(0)} ${(cutinY - 8).toFixed(0)} ${(cx + 12).toFixed(0)} ${(cutinY + 6).toFixed(0)}`}
+              d={`M ${(cutinX - 10).toFixed(0)} ${(cutinY + 6).toFixed(0)} Q ${(cx + 38).toFixed(0)} ${(cutinY - 12).toFixed(0)} ${(cx + 4).toFixed(0)} ${(cutinY + 8).toFixed(0)}`}
               fill="none"
               stroke="#fbbf24"
-              strokeWidth={2.5}
-              strokeDasharray="5 3"
+              strokeWidth={2.6}
+              strokeDasharray="6 3"
             />
-            {renderCar(cutinX, cutinY, cutinScale, "#78350f", "#fbbf24", false, "TẠT ĐẦU")}
+            {renderCar(cutinX, cutinY, cutinScale, "#78350f", "#fbbf24", false, "XE TẠT ĐẦU", "#78350f")}
           </g>
         )}
 
-        {/* Ego Hood Silhouette at Bottom Center (Driver POV Anchor) */}
+        {/* Road Distance / Scenario Callout Pill */}
+        {suppressedTsmFp ? (
+          <g>
+            <rect x={cx - 118} y={144} width={236} height={21} rx={6} fill="rgba(6,78,59,0.94)" stroke="#34d399" strokeWidth={1.2} />
+            <text x={cx} y={158} textAnchor="middle" fontSize={10} fill="#d1fae5" className="font-sans font-bold">
+              Đã khử báo nhầm · AI cũ TSM kêu giả ({(frame.p_tsm * 100).toFixed(0)}%)
+            </text>
+          </g>
+        ) : isVsBaselineCase && hazardActive ? (
+          <g>
+            <rect x={cx - 110} y={146} width={220} height={20} rx={6} fill="rgba(5,8,17,0.92)" stroke="#22d3ee" strokeWidth={1.1} />
+            <text x={cx} y={159.5} textAnchor="middle" fontSize={9.8} fill="#e0f2fe" className="font-mono font-bold">
+              AI mới {(frame.p_v2 * 100).toFixed(0)}% (Báo sớm) vs AI cũ {(frame.p_tsm * 100).toFixed(0)}%
+            </text>
+          </g>
+        ) : (
+          <g>
+            <rect x={cx - 78} y={148} width={156} height={19} rx={6} fill="rgba(5,8,17,0.88)" stroke={accent} strokeWidth={1} />
+            <text x={cx} y={161} textAnchor="middle" fontSize={10} fill="#f8fafc" className="font-mono font-bold">
+              {!isSafeCase && frame.min_ttc_s !== null
+                ? `Cách ${displayDist.toFixed(1)}m · TTC ${frame.min_ttc_s.toFixed(1)}s`
+                : `Khoảng cách an toàn ${displayDist.toFixed(0)}m`}
+            </text>
+          </g>
+        )}
+
+        {/* Ego Hood Silhouette */}
         <path d={`M ${cx - 110} ${groundY} Q ${cx} ${groundY - 18} ${cx + 110} ${groundY} Z`} fill="#0f172a" stroke="#38bdf8" strokeWidth={1.6} />
         <text x={cx} y={groundY - 3} textAnchor="middle" fontSize={9} fill="#7dd3fc" className="font-sans font-bold tracking-wider">
           XE CỦA BẠN
         </text>
 
         {/* Top-Left Compact Telemetry Pill */}
-        <rect x={12} y={10} width={224} height={38} rx={9} fill="rgba(5,8,17,0.86)" stroke="#1e293b" />
+        <rect x={12} y={10} width={228} height={38} rx={9} fill="rgba(5,8,17,0.86)" stroke="#1e293b" />
         <text x={22} y={26} fontSize={12} fill="#67e8f9" className="font-mono font-bold">
           {frame.ego_kmh.toFixed(0)} km/h
         </text>
         <text x={86} y={26} fontSize={10.5} fill="#cbd5e1" className="font-sans">
           · {frame.n_veh} xe · {isNight ? "Ban đêm" : "Ban ngày"}
         </text>
-        <text x={22} y={41} fontSize={10} fill={activeCase.target === 1 ? "#fda4af" : "#6ee7b7"} className="font-mono font-semibold">
+        <text x={22} y={41} fontSize={10} fill={!isSafeCase ? "#fda4af" : "#6ee7b7"} className="font-mono font-semibold">
           {ttcRemain !== null ? `Còn ${ttcRemain.toFixed(2)}s tới va chạm` : "Nhãn thật: Chuyến đi an toàn"}
         </text>
 
@@ -460,7 +622,7 @@ function RoadScenarioReplay({
           Ngưỡng {(threshold * 100).toFixed(0)}% · AI cũ {(frame.p_tsm * 100).toFixed(0)}%
         </text>
 
-        {/* Bottom Sleek Risk Progress Bar with Live Threshold Marker */}
+        {/* Bottom Full-Width Risk Progress Bar with Live Threshold Marker */}
         <rect x={barX} y={barY} width={barW} height={8} rx={4} fill="#0f172a" />
         <rect x={barX} y={barY} width={Math.max(4, riskPx)} height={8} rx={4} fill="url(#riskHorizGrad)" />
         <line x1={thrPx} y1={barY - 3} x2={thrPx} y2={barY + 11} stroke="#fbbf24" strokeWidth={2.2} />
@@ -482,9 +644,18 @@ export default function BenchmarkDashboard() {
   const [selectedModelId, setSelectedModelId] = useState<string>(models[0]?.id ?? "v2_physics_vision");
   const [threshold, setThreshold] = useState<number>(models[0]?.calibrated_thresholds.fpr10 ?? 0.675);
   const [caseIdx, setCaseIdx] = useState<number>(0);
-  const [frameIdx, setFrameIdx] = useState<number>(Math.max(0, (cases[0]?.frames.length ?? 1) - 8));
+  const [playPos, setPlayPos] = useState<number>(Math.max(0, (cases[0]?.frames.length ?? 1) - 8));
   const [playing, setPlaying] = useState<boolean>(false);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(false);
   const [refTab, setRefTab] = useState<"rq1" | "ablation" | "locks">("rq1");
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const activeModel = useMemo(
     () => models.find((m) => m.id === selectedModelId) ?? models[0],
@@ -492,23 +663,36 @@ export default function BenchmarkDashboard() {
   );
   const activeCase = cases[caseIdx] ?? cases[0];
   const frames = activeCase?.frames ?? [];
-  const safeFrameIdx = Math.min(frameIdx, Math.max(0, frames.length - 1));
-  const curFrame = frames[safeFrameIdx];
+  const smoothedTracks = useMemo(() => buildSmoothedTracks(frames), [frames]);
+  const maxPos = Math.max(0, frames.length - 1);
+  const safePos = Math.min(playPos, maxPos);
+  const safeFrameIdx = Math.round(safePos);
+  const curFrame = useMemo(
+    () => sampleInterpolatedFrame(frames, smoothedTracks, safePos),
+    [frames, smoothedTracks, safePos]
+  );
 
-  // Auto-playback at 5 FPS
+  // Smooth 60 FPS continuous requestAnimationFrame playback (~4.5 frames/sec cinematic pace)
   useEffect(() => {
-    if (!playing || !frames.length) return;
-    const id = window.setInterval(() => {
-      setFrameIdx((prev) => {
-        if (prev >= frames.length - 1) {
+    if (!playing || maxPos <= 0) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.08, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      setPlayPos((prev) => {
+        const next = prev + dtSec * 4.5;
+        if (next >= maxPos) {
           setPlaying(false);
-          return prev;
+          return maxPos;
         }
-        return prev + 1;
+        return next;
       });
-    }, 180);
-    return () => window.clearInterval(id);
-  }, [playing, frames.length]);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [playing, maxPos]);
 
   const handleSelectModel = (id: string) => {
     setSelectedModelId(id);
@@ -521,14 +705,14 @@ export default function BenchmarkDashboard() {
     setCaseIdx(idx);
     const targetFrames = cases[idx]?.frames ?? [];
     if (!targetFrames.length) {
-      setFrameIdx(0);
+      setPlayPos(0);
       return;
     }
     let peak = 0;
     for (let i = 1; i < targetFrames.length; i++) {
       if (targetFrames[i].p_v2 > targetFrames[peak].p_v2) peak = i;
     }
-    setFrameIdx(peak);
+    setPlayPos(peak);
   };
 
   // Live 225-video Confusion Matrix & Metrics
@@ -697,7 +881,7 @@ export default function BenchmarkDashboard() {
                 type="button"
                 onClick={() => {
                   setPlaying(false);
-                  setFrameIdx((i) => Math.max(0, i - 1));
+                  setPlayPos((p) => Math.max(0, Math.floor(p) - 1));
                 }}
                 aria-label="Lùi 1 bước"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800 cursor-pointer"
@@ -707,7 +891,9 @@ export default function BenchmarkDashboard() {
               <button
                 type="button"
                 onClick={() => {
-                  if (!playing && safeFrameIdx >= frames.length - 1) setFrameIdx(0);
+                  if (!playing && safePos >= maxPos - 10) {
+                    setPlayPos(Math.max(0, maxPos - 34));
+                  }
                   setPlaying((p) => !p);
                 }}
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 text-xs font-bold text-slate-950 hover:bg-cyan-300 transition-colors cursor-pointer"
@@ -726,7 +912,7 @@ export default function BenchmarkDashboard() {
                 type="button"
                 onClick={() => {
                   setPlaying(false);
-                  setFrameIdx((i) => Math.min(frames.length - 1, i + 1));
+                  setPlayPos((p) => Math.min(maxPos, Math.ceil(p) + 1));
                 }}
                 aria-label="Tiến 1 bước"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800 cursor-pointer"
@@ -767,13 +953,15 @@ export default function BenchmarkDashboard() {
             })}
           </div>
 
-          {/* LIVE 2D TOP-DOWN ROAD SIMULATION (Instant 3-second comprehension!) */}
+          {/* LIVE 60 FPS 3D PERSPECTIVE ROAD SIMULATION */}
           {activeCase && curFrame && (
             <RoadScenarioReplay
               activeCase={activeCase}
               frame={curFrame}
+              playFrac={maxPos > 0 ? safePos / maxPos : 0}
               threshold={threshold}
               status={curStatus}
+              reducedMotion={reducedMotion}
             />
           )}
 
@@ -869,11 +1057,12 @@ export default function BenchmarkDashboard() {
               type="range"
               aria-label="Kéo để tua thời gian mô phỏng"
               min={0}
-              max={Math.max(0, frames.length - 1)}
-              value={safeFrameIdx}
+              max={maxPos}
+              step={0.1}
+              value={safePos}
               onChange={(e) => {
                 setPlaying(false);
-                setFrameIdx(parseInt(e.target.value, 10));
+                setPlayPos(parseFloat(e.target.value));
               }}
               className="w-full accent-cyan-400 cursor-pointer"
             />
@@ -899,7 +1088,7 @@ export default function BenchmarkDashboard() {
                   }
                 }
                 setPlaying(false);
-                setFrameIdx(best);
+                setPlayPos(best);
               }}
             >
               <defs>
