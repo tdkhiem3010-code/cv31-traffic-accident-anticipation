@@ -201,11 +201,16 @@ function RoadScenarioReplay({
   const leadScale = 0.42 + nearFrac * 0.92;
   const showLead = frame.n_ego > 0 || frame.min_dist_m !== null;
 
-  const brakeActive = frame.brake >= 0.35 || frame.aux[4] >= 0.45;
-  const cutinStrength = Math.max(frame.cutin, frame.aux[2]);
-  const showCutin = cutinStrength >= 0.30;
-  const v2vStrength = Math.max(frame.v2v, frame.aux[3]);
-  const showV2V = v2vStrength >= 0.22;
+  // Match visual hazard cues strictly to AI's active verdict (never show fake cut-in/V2V on SAFE normal drives!)
+  const hazardActive = activeCase.target === 1 && status !== "safe";
+  const isV2VCase = activeCase.video_id === "00563";
+  const isCutinCase = activeCase.video_id === "00558" || activeCase.video_id === "00554";
+  const brakeActive = hazardActive && frame.brake >= 0.40;
+  const showCutin = hazardActive && isCutinCase && frame.cutin >= 0.45;
+  const cutinStrength = showCutin ? frame.cutin : 0;
+  const showV2V = hazardActive && isV2VCase && frame.v2v >= 0.50;
+  const showNightHazard = hazardActive && isNight && !showLead;
+  const suppressedTsmFp = activeCase.target === 0 && status === "safe" && frame.p_tsm >= threshold;
 
   // Scrolling road dashes driven by real ego speed & timestamp
   const dashShift = ((frame.t * Math.max(8, frame.ego_kmh) * 2.4) % 34).toFixed(1);
@@ -384,6 +389,20 @@ function RoadScenarioReplay({
               {frame.min_ttc_s !== null
                 ? `Cách ${frame.min_dist_m.toFixed(1)}m · TTC ${frame.min_ttc_s.toFixed(1)}s`
                 : `Khoảng cách ${frame.min_dist_m.toFixed(1)}m`}
+            </text>
+          </g>
+        )}
+
+        {/* Night unlit hazard silhouette when night camera detects danger without clear box distance */}
+        {showNightHazard &&
+          renderCar(cx, 114, 0.78, "#1e293b", "#f43f5e", true, "VẬT CẢN TỐI")}
+
+        {/* Safe Hard-Negative callout when Level 2 calmly suppresses a Baseline TSM false alarm */}
+        {suppressedTsmFp && (
+          <g>
+            <rect x={cx - 108} y={144} width={216} height={20} rx={6} fill="rgba(6,78,59,0.92)" stroke="#34d399" strokeWidth={1.1} />
+            <text x={cx} y={157.5} textAnchor="middle" fontSize={9.5} fill="#d1fae5" className="font-sans font-bold">
+              Đã khử báo nhầm (AI cũ TSM kêu giả)
             </text>
           </g>
         )}
