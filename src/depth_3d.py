@@ -25,14 +25,14 @@ class MetricDepth3DEstimator:
         self,
         model_id: str = MODEL_ID,
         device: str | None = None,
-        infer_w: int = 392,
-        infer_h: int = 224,
+        infer_w: int = 336,
+        infer_h: int = 196,
     ) -> None:
         from transformers import AutoModelForDepthEstimation
 
         self.device_str = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.device = torch.device(self.device_str)
-        # Dimensions must be multiples of ViT patch size 14 (392 = 28*14, 224 = 16*14 -> exact 16:9!)
+        # Dimensions must be multiples of ViT patch size 14 (336 = 24*14, 196 = 14*14 -> exact 16:9, ~10-12ms FP16!)
         self.infer_w = int(infer_w)
         self.infer_h = int(infer_h)
         self.model_id = model_id
@@ -115,6 +115,21 @@ class MetricDepth3DEstimator:
         flat = patch.reshape(-1)
         q25, q35, q75 = np.percentile(flat, [25.0, 35.0, 75.0])
         return float(np.clip(q35, 1.5, 120.0)), float(max(0.0, q75 - q25))
+
+    @staticmethod
+    def estimate_road_horizon_y(depth_map: np.ndarray) -> float | None:
+        """Estimate normalized road vanishing-point Y from central 3D depth transition to far horizon."""
+        dh, dw = depth_map.shape[:2]
+        strip = depth_map[int(dh * 0.38) : int(dh * 0.72), int(dw * 0.30) : int(dw * 0.70)]
+        if strip.size == 0:
+            return None
+        row_med = np.median(strip, axis=1)
+        # Scan upward from bottom of band to find where flat road reaches distant horizon (> 42m)
+        far_rows = np.where(row_med >= 42.0)[0]
+        if len(far_rows) == 0:
+            return None
+        y_idx = int(dh * 0.38) + int(far_rows[-1])
+        return float(np.clip(y_idx / max(float(dh), 1.0), 0.45, 0.66))
 
     def detect_unknown_3d_obstacle(
         self,

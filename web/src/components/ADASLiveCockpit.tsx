@@ -485,7 +485,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   const [deepFusion, setDeepFusion] = useState<boolean>(true);
-  const [farScan, setFarScan] = useState<boolean>(true);
+  const [farScan, setFarScan] = useState<boolean>(false);
   const [showOverlays, setShowOverlays] = useState<boolean>(false);
   const [showDepth, setShowDepth] = useState<boolean>(false);
   const [showCorridor, setShowCorridor] = useState<boolean>(true);
@@ -706,7 +706,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
     if (inFlightRef.current || video.readyState < 2) return;
     if (sourceMode === "video" && (video.paused || video.ended)) return;
 
-    const targetW = Math.min(1024, video.videoWidth || 1024);
+    const targetW = Math.min(960, video.videoWidth || 960);
     const targetH = Math.max(240, Math.round((video.videoHeight / Math.max(1, video.videoWidth)) * targetW));
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
@@ -735,7 +735,7 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
         wsRef.current.send(pkt);
       },
       "image/jpeg",
-      0.85
+      0.80
     );
   };
 
@@ -785,11 +785,15 @@ export default function ADASLiveCockpit({ apiUrl, backendConnected }: ADASLiveCo
         if (sourceMode === "video" && videoRef.current) {
           videoRef.current.play().catch(() => {});
         }
-        timerRef.current = window.setInterval(captureAndSend, 80);
+        // Kick off immediately + keep lightweight watchdog to auto-resume after user pause/seek
+        window.requestAnimationFrame(captureAndSend);
+        timerRef.current = window.setInterval(captureAndSend, 180);
       };
 
       ws.onmessage = (ev) => {
         inFlightRef.current = false;
+        // Zero-idle chaining: capture next frame right away instead of sleeping for an interval tick
+        window.requestAnimationFrame(captureAndSend);
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "error") {

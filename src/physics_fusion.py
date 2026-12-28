@@ -167,6 +167,7 @@ class EgoMotionAndEnvEstimator:
         self.ego_yaw_rad_s: float = 0.0
         self.cam_dx: float = 0.0
         self.cam_dy: float = 0.0
+        self.horizon_y: float = 0.55
 
     def reset(self) -> None:
         self.prev_gray = None
@@ -177,12 +178,14 @@ class EgoMotionAndEnvEstimator:
         self.ego_yaw_rad_s = 0.0
         self.cam_dx = 0.0
         self.cam_dy = 0.0
+        self.horizon_y = 0.55
 
     def step(
         self,
         frame_bgr: np.ndarray,
         t_sec: float,
         vehicle_boxes_xyxy: list[tuple[float, float, float, float]],
+        horizon_y: float | None = None,
     ) -> dict[str, Any]:
         orig_h, orig_w = frame_bgr.shape[:2]
         # Downsample to 320x180 for < 1.8 ms optical flow + environment analysis
@@ -206,10 +209,10 @@ class EgoMotionAndEnvEstimator:
         cam_dx_full, cam_dy_full = 0.0, 0.0
         if self.prev_gray is not None and (t_sec - self.prev_t) > 0.02:
             dt = float(np.clip(t_sec - self.prev_t, 0.03, 0.45))
-            # Build background mask excluding dynamic vehicle boxes & car hood
+            # Build background mask excluding sky top, dynamic vehicles & static car hood/dashboard reflection
             mask = np.full((sh, sw), 255, dtype=np.uint8)
             mask[: int(sh * 0.12), :] = 0
-            mask[int(sh * 0.86) :, :] = 0
+            mask[int(sh * 0.80) :, :] = 0
             for x1, y1, x2, y2 in vehicle_boxes_xyxy:
                 mx1 = max(0, int(x1 * sx) - 4)
                 my1 = max(0, int(y1 * sy) - 4)
@@ -247,30 +250,30 @@ class EgoMotionAndEnvEstimator:
                     raw_yaw = (-med_dx / max(sw, 1)) * 1.83 / dt
                     self.ego_yaw_rad_s = 0.45 * float(np.clip(raw_yaw, -1.2, 1.2)) + 0.55 * self.ego_yaw_rad_s
 
-                    # Turn-immune forward ego speed from PURE VERTICAL downward road flow below horizon!
-                    # Horizontal yaw rotation creates large dx (NOT downward dy), so using pure vertical dy / (y - vp_y)
-                    # prevents sharp 13 km/h turns from falsely reading 55+ km/h!
-                    vp_y = sh * 0.46
-                    ground = p0[:, 1] >= sh * 0.56
+                    # Turn-immune forward ego speed from PURE VERTICAL downward road flow below camera horizon!
+                    # Exclude static dashboard/hood (y >= 0.80) & sky above horizon_y so reflections don't lock speed to 5 km/h.
+                    h_norm = float(np.clip(self.horizon_y if horizon_y is None else horizon_y, 0.44, 0.66))
+                    vp_y = sh * (h_norm - 0.04)
+                    ground = (p0[:, 1] >= sh * max(0.50, h_norm + 0.02)) & (p0[:, 1] < sh * 0.80)
                     if np.sum(ground) >= 4:
                         gp0 = p0[ground]
                         gp1 = p1[ground]
                         dy_g = (gp1[:, 1] - gp0[:, 1]) - med_dy
                         y_below = np.maximum(gp0[:, 1] - vp_y, 10.0)
-                        # Keep ALL ground points (including <= 0!) so median isn't biased upward during turns
                         vert_rates = (dy_g / y_below) / dt
-                        med_vert = float(np.clip(np.median(vert_rates), 0.0, 2.5))
-                        # During sharp turns (|yaw| > 0.25), residual pitch/fisheye roll adds slight dy bias -> damp gently
+                        # Straight driving: p72 ignores zero-flow windshield glare while reading true moving asphalt;
+                        # Sharp turns: median + turn_damp blocks fisheye roll from inflating slow turns.
+                        is_turning = abs(self.ego_yaw_rad_s) >= 0.18
+                        stat_vert = float(np.median(vert_rates)) if is_turning else float(np.percentile(vert_rates, 72.0))
+                        med_vert = float(np.clip(stat_vert, 0.0, 2.8))
                         turn_damp = 1.0 / (1.0 + 1.4 * max(0.0, abs(self.ego_yaw_rad_s) - 0.18))
-                        # Calibrated for highway & urban asphalt (vert_rate 0.55/s -> ~11.5 m/s = 41 km/h; pure pan dy=0 -> 0 km/h)
-                        est_speed = float(np.clip(med_vert * 21.0 * turn_damp, 0.0, 36.0))
+                        est_speed = float(np.clip(med_vert * 22.0 * turn_damp, 0.0, 36.0))
                         self.prev_speed_mps = self.ego_speed_mps
-                        self.ego_speed_mps = 0.35 * est_speed + 0.65 * self.ego_speed_mps
+                        self.ego_speed_mps = 0.40 * est_speed + 0.60 * self.ego_speed_mps
                         raw_acc = (self.ego_speed_mps - self.prev_speed_mps) / dt
                         self.ego_accel_mps2 = 0.35 * float(np.clip(raw_acc, -9.0, 6.0)) + 0.65 * self.ego_accel_mps2
                     else:
-                        # No ground flow visible -> gently decay speed instead of freezing high
-                        self.ego_speed_mps *= 0.92
+                        self.ego_speed_mps *= 0.94
 
         self.cam_dx = cam_dx_full
         self.cam_dy = cam_dy_full
@@ -388,15 +391,17 @@ def merge_full_and_horizon_detections(
     return kept
 
 
-def build_curved_corridor_polygon(ego_yaw_rad_s: float) -> list[list[float]]:
-    """Return normalized 8-point extended curved ego-lane corridor reaching far down the road for early cut-ins."""
-    # Bend top horizon center proportionally to estimated steering rate
+def build_curved_corridor_polygon(ego_yaw_rad_s: float, horizon_y: float = 0.56) -> list[list[float]]:
+    """Return normalized 8-point curved ego-lane corridor anchored cleanly to the camera's live road horizon."""
+    y_bot = 0.94
+    y_top = float(np.clip(horizon_y + 0.015, 0.46, 0.68))
+    span = max(0.18, y_bot - y_top)
     bend = float(np.clip(ego_yaw_rad_s * 0.16, -0.14, 0.14))
     left_pts = []
     right_pts = []
     for f in (0.0, 0.35, 0.70, 1.0):
-        y = 0.98 - f * 0.54  # 0.98 bottom -> 0.44 deep horizon reach (~65-75m ahead!)
-        half_w = 0.24 * (1.0 - f) + 0.048 * f
+        y = y_bot - f * span
+        half_w = 0.23 * (1.0 - f) + 0.042 * f
         cx = 0.50 + bend * (f * f)
         left_pts.append([round(float(np.clip(cx - half_w, 0.02, 0.98)), 4), round(y, 4)])
         right_pts.append([round(float(np.clip(cx + half_w, 0.02, 0.98)), 4), round(y, 4)])

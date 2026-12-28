@@ -204,10 +204,11 @@ def test_adas_v2_synthetic_rtx2060_benchmark() -> None:
 
     root = Path(__file__).resolve().parent.parent
     ckpts = root / "artifacts" / "checkpoints"
-    yolo_p = ckpts / "yolo11m.pt"
+    yolo_s = ckpts / "yolo11s.pt"
+    yolo_p = yolo_s if yolo_s.exists() else (ckpts / "yolo11m.pt")
     tsm_p = ckpts / "best_tsm_resnet34_bce.pt"
     if not yolo_p.exists():
-        print("[SKIP] yolo11m.pt not found locally.")
+        print("[SKIP] yolo11s.pt / yolo11m.pt not found locally.")
         return
 
     fusion_p = ckpts / "best_causal_physics_vision_v2.pt"
@@ -215,29 +216,30 @@ def test_adas_v2_synthetic_rtx2060_benchmark() -> None:
         yolo_weights=str(yolo_p),
         tsm_checkpoint=tsm_p if tsm_p.exists() else None,
         fusion_checkpoint=fusion_p if fusion_p.exists() else None,
-        imgsz=896,
+        imgsz=960,
         far_imgsz=576,
         conf=0.16,
-        enable_far_scan=True,
+        enable_far_scan=False,
         enable_depth_3d=True,
+        depth_stride=3,
     )
     rng = np.random.default_rng(42)
     lats = []
-    for i in range(10):
+    for i in range(15):
         fr = rng.integers(30, 180, size=(720, 1280, 3), dtype=np.uint8)
-        out = eng.step_frame(fr, t_sec=i * 0.1, enable_deep_fusion=True, show_depth=(i == 9), return_features=True)
+        out = eng.step_frame(fr, t_sec=i * 0.04, enable_deep_fusion=True, show_depth=(i == 14), return_features=True)
         assert out["phys_vec"].shape == (PHYS_DIM,)
         assert out["tsm_feat"].shape == (512,)
         assert np.isfinite(out["phys_vec"]).all() and np.isfinite(out["tsm_feat"]).all()
         if fusion_p.exists():
             assert out["engine_version"] in ("v2_learned_fusion", "v2_depth3d_fusion")
             assert out["risk_ai_v2"] is not None
-        if i == 9 and out["depth_3d_active"]:
+        if i == 14 and out["depth_3d_active"]:
             assert isinstance(out["depth_b64"], str) and len(out["depth_b64"]) > 200
-        if i >= 3:
+        if i >= 4:
             lats.append(out["latency_ms"])
     mean_ms = float(np.mean(lats))
-    print(f"[PASS] ADASObjectEngine v2+Depth3D (YOLO11m-896 + FarScan-576 + Depth3D + TSM | {out['engine_version']}) on {eng.device_str}: {mean_ms:.1f} ms/frame ({1000.0/max(mean_ms,1):.1f} FPS)")
+    print(f"[PASS] ADASObjectEngine v2+Depth3D (YOLO11s-960 single-pass + Depth3D/3 + TSM | {out['engine_version']}) on {eng.device_str}: {mean_ms:.1f} ms/frame ({1000.0/max(mean_ms,1):.1f} FPS)")
 
 
 def test_adas_v2_false_alarm_and_cutin_gates() -> None:
@@ -271,6 +273,10 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
     eng.prev_risk_total = 0.0
     eng.danger_streak = 0
     eng.depth_scale = 0.55
+    eng.horizon_y = 0.55
+    eng._horizon_updates = 0
+    eng._cached_depth_map = None
+    eng.depth_stride = 3
     eng.frame_counter = 0
     eng.last_t = -1.0
 
@@ -384,15 +390,41 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
         ev = turn_est.step(shifted, k * 0.2, [])
     assert ev["ego_kmh"] < 15.0, f"Pure horizontal turn falsely inflated ego_kmh to {ev['ego_kmh']}"
 
-    # 9. Extended ego-lane corridor (y=0.44) + far-range (38m) & smooth-asphalt cut-in unlock!
+    # 9. Auto-Horizon corridor adapts to upward-tilted dashcam (horizon ~0.62) instead of poking into sky!
+    eng.reset()
+    set_ego_speed(11.0)
+    # Place 3 distant cars whose tires sit at y2 = 0.64 * img_h (upward-tilted dashcam!)
+    far_cars = [
+        (300.0, img_h * 0.60, 350.0, img_h * 0.64, 2, 0.85, False),
+        (560.0, img_h * 0.605, 610.0, img_h * 0.645, 2, 0.85, False),
+        (820.0, img_h * 0.60, 870.0, img_h * 0.64, 2, 0.85, False),
+    ]
+    for step in range(8):
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=far_cars: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.1, enable_deep_fusion=False)
+    min_corridor_y = min(pt[1] for pt in out["corridor_poly"])
+    assert 0.59 <= min_corridor_y <= 0.66, f"Auto-horizon failed to lock onto road at ~0.63: min_y={min_corridor_y}"
+
+    # 10. Active cross-over cut-in CONTINUITY: SUV starts outside lane (+3.2m), crosses RIGHT into our nose (+0.9m @ 8m)
+    #     with nearly matching longitudinal speed -> MUST stay RED DANGER even AFTER crossing in_ego_lane!
+    eng.reset()
+    set_ego_speed(9.0)
+    xs = [3.2, 2.5, 1.8, 1.2, 0.7]
+    for step, x_m in enumerate(xs):
+        dets = [box_for(2, x_m, 9.0)]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.12, enable_deep_fusion=False)
+    assert out["level"] == 2 and any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"]), (
+        f"Active in-lane cross-over cut-in was missed once car entered lane: {out}"
+    )
+
+    # 11. Far-range cut-in (38m) & smooth-asphalt low-speed unlock!
     eng.reset()
     set_ego_speed(11.0)
     for step in range(5):
         dets = [box_for(2, 3.8 - 0.35 * step, 38.0 - 0.3 * step)]
         eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
         out = eng.step_frame(blank, t_sec=step * 0.2, enable_deep_fusion=False)
-    min_corridor_y = min(pt[1] for pt in out["corridor_poly"])
-    assert min_corridor_y <= 0.45, f"Corridor not extended far enough: min_y={min_corridor_y}"
     assert any(tr["tag"] == "CẮT LÀN" for tr in out["tracks"]) and out["level"] >= 1, f"Far 38m cut-in missed: {out}"
 
     eng.reset()
@@ -405,7 +437,7 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
         f"Cut-in falsely silenced by Lock 2 at low estimated ego speed: {out}"
     )
 
-    print("[PASS] All 12-scenario & 4-lock gates (3D lane, kinetic lock, T-bone, pop-out, extended cut-in, slow turn) verified.")
+    print("[PASS] All 12-scenario & 4-lock gates (3D lane, auto-horizon, cross-over cut-in, kinetic lock, T-bone, pop-out, slow turn) verified.")
 
 
 if __name__ == "__main__":
