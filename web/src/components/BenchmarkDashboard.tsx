@@ -167,7 +167,7 @@ function interpolateTta(tauGrid: number[], ttaGrid: number[], tau: number): numb
   return ttaGrid[0];
 }
 
-/** 2D Top-Down Road & Mini-Radar visual replay driven directly by real Nexar Test telemetry */
+/** High-contrast 3D Perspective ADAS Radar Replay (Tesla/Mobileye driver-view style) driven by real Nexar telemetry */
 function RoadScenarioReplay({
   activeCase,
   frame,
@@ -180,270 +180,271 @@ function RoadScenarioReplay({
   status: "safe" | "caution" | "danger";
 }) {
   const w = 720;
-  const h = 166;
-  const roadLeft = 178;
-  const roadW = 304;
-  const roadRight = roadLeft + roadW;
-  const centerX = roadLeft + roadW / 2;
-  const laneW = roadW / 3;
+  const h = 216;
+  const cx = w / 2;
+  const horizonY = 58;
+  const groundY = 192;
 
-  // Scroll dashed road lane markings proportionally to ego speed & timestamp
-  const dashOffset = ((frame.t * Math.max(6, frame.ego_kmh) * 2.1) % 28).toFixed(1);
-
-  const egoY = 122;
-  // Map real front vehicle distance (4m..45m) onto road depth (y=18..94)
-  const distClamped = frame.min_dist_m !== null ? Math.min(48, Math.max(4, frame.min_dist_m)) : 32;
-  const leadY = 18 + ((48 - distClamped) / 44) * 70;
-  const showLead = frame.n_ego > 0 || frame.min_dist_m !== null;
-  const brakeActive = frame.brake >= 0.35 || frame.aux[4] >= 0.45;
-  const cutinStrength = Math.max(frame.cutin, frame.aux[2]);
-  const showCutin = cutinStrength >= 0.32;
-  const v2vStrength = Math.max(frame.v2v, frame.aux[3]);
-  const showV2V = v2vStrength >= 0.22;
-
-  const coneFill =
+  const isNight = activeCase.night_score >= 0.45;
+  const accent = status === "danger" ? "#f43f5e" : status === "caution" ? "#fbbf24" : "#22d3ee";
+  const accentFill =
     status === "danger"
       ? "rgba(244, 63, 94, 0.22)"
       : status === "caution"
       ? "rgba(251, 191, 36, 0.18)"
-      : "rgba(34, 211, 238, 0.13)";
-  const coneStroke =
-    status === "danger" ? "#f43f5e" : status === "caution" ? "#fbbf24" : "#22d3ee";
+      : "rgba(34, 211, 238, 0.14)";
 
-  // Cut-in car moves closer to center lane as cutinStrength increases
-  const cutinX = centerX + laneW * (1.02 - 0.58 * Math.min(1, cutinStrength));
-  const cutinY = Math.min(102, Math.max(44, leadY + 14));
+  // Perspective mapping: depth 0 (far ~55m at horizon) -> 1 (near ~4m at hood)
+  const distClamped = frame.min_dist_m !== null ? Math.min(55, Math.max(4, frame.min_dist_m)) : 36;
+  const nearFrac = Math.pow(Math.max(0.08, Math.min(1, (55 - distClamped) / 51)), 1.35);
+  const leadY = horizonY + 14 + nearFrac * (groundY - horizonY - 56);
+  const leadScale = 0.42 + nearFrac * 0.92;
+  const showLead = frame.n_ego > 0 || frame.min_dist_m !== null;
 
-  // Right-side vertical Risk Gauge
-  const gaugeX = 532;
-  const gaugeY = 24;
-  const gaugeH = 114;
-  const fillH = Math.round(Math.min(1, Math.max(0, frame.p_v2)) * gaugeH);
-  const thrY = gaugeY + (1 - Math.min(1, Math.max(0, threshold))) * gaugeH;
+  const brakeActive = frame.brake >= 0.35 || frame.aux[4] >= 0.45;
+  const cutinStrength = Math.max(frame.cutin, frame.aux[2]);
+  const showCutin = cutinStrength >= 0.30;
+  const v2vStrength = Math.max(frame.v2v, frame.aux[3]);
+  const showV2V = v2vStrength >= 0.22;
+
+  // Scrolling road dashes driven by real ego speed & timestamp
+  const dashShift = ((frame.t * Math.max(8, frame.ego_kmh) * 2.4) % 34).toFixed(1);
+
+  // Cut-in car position sliding from right lane toward ego center
+  const cutinFrac = Math.min(0.88, Math.max(0.28, nearFrac + 0.1));
+  const cutinY = horizonY + 18 + cutinFrac * (groundY - horizonY - 52);
+  const cutinScale = 0.46 + cutinFrac * 0.85;
+  const laneSpreadAtCutin = 42 + cutinFrac * 155;
+  const cutinX = cx + laneSpreadAtCutin * (1.05 - 0.62 * Math.min(1, cutinStrength));
 
   const ttcRemain =
     activeCase.time_of_event !== null ? Math.max(0, activeCase.time_of_event - frame.t) : null;
 
+  // Bottom full-width Risk Progress Bar
+  const barX = 16;
+  const barW = w - 32;
+  const barY = 200;
+  const riskPx = Math.round(Math.min(1, Math.max(0, frame.p_v2)) * barW);
+  const thrPx = barX + Math.round(Math.min(1, Math.max(0, threshold)) * barW);
+
+  const renderCar = (
+    x: number,
+    y: number,
+    scale: number,
+    bodyFill: string,
+    strokeCol: string,
+    brakeGlow: boolean,
+    label?: string
+  ) => (
+    <g transform={`translate(${x.toFixed(1)}, ${y.toFixed(1)}) scale(${scale.toFixed(2)})`}>
+      {/* Ground shadow */}
+      <ellipse cx={0} cy={14} rx={30} ry={6} fill="rgba(0,0,0,0.65)" />
+      {/* Tires */}
+      <rect x={-25} y={6} width={9} height={9} rx={2} fill="#020617" />
+      <rect x={16} y={6} width={9} height={9} rx={2} fill="#020617" />
+      {/* Lower body */}
+      <rect x={-27} y={-6} width={54} height={17} rx={5} fill={bodyFill} stroke={strokeCol} strokeWidth={1.6} />
+      {/* Cabin / roof */}
+      <path d="M -20 -6 L -14 -20 L 14 -20 L 20 -6 Z" fill={bodyFill} stroke={strokeCol} strokeWidth={1.5} />
+      {/* Rear windshield */}
+      <path d="M -15 -7 L -11 -17 L 11 -17 L 15 -7 Z" fill="#091122" />
+      {/* Tail lamps (glow bright crimson when braking!) */}
+      {brakeGlow && (
+        <>
+          <circle cx={-19} cy={0} r={9} fill="rgba(239,68,68,0.42)" />
+          <circle cx={19} cy={0} r={9} fill="rgba(239,68,68,0.42)" />
+        </>
+      )}
+      <rect x={-24} y={-2.5} width={10} height={4.5} rx={1.5} fill={brakeGlow ? "#ff2e4c" : "#991b1b"} />
+      <rect x={14} y={-2.5} width={10} height={4.5} rx={1.5} fill={brakeGlow ? "#ff2e4c" : "#991b1b"} />
+      {/* License plate */}
+      <rect x={-6} y={2} width={12} height={4.5} rx={1} fill="#cbd5e1" opacity={0.75} />
+      {label && (
+        <g>
+          <rect x={-34} y={-39} width={68} height={15} rx={4} fill="#050811" stroke={strokeCol} strokeWidth={1} />
+          <text x={0} y={-28.5} textAnchor="middle" fontSize={9.5} fill="#f8fafc" className="font-mono font-bold">
+            {label}
+          </text>
+        </g>
+      )}
+    </g>
+  );
+
   return (
-    <div className="rounded-xl border border-slate-800 bg-[#050914] p-2.5">
+    <div className="rounded-xl border border-slate-800 bg-[#050914] overflow-hidden">
       <svg
         viewBox={`0 0 ${w} ${h}`}
-        className="w-full h-auto select-none"
+        className="w-full h-auto block select-none"
         role="img"
-        aria-label="Mô phỏng trực quan làn đường và khoảng cách xe theo thời gian thực"
+        aria-label="Mô phỏng góc nhìn tài xế 3D theo dữ liệu thực tế"
       >
         <defs>
-          <linearGradient id="roadSurface" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#0f172a" />
-            <stop offset="100%" stopColor="#1e293b" stopOpacity="0.85" />
+          <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={isNight ? "#02050d" : "#0b1930"} />
+            <stop offset="100%" stopColor={isNight ? "#0b1326" : "#172c4d"} />
           </linearGradient>
-          <linearGradient id="riskVertGrad" x1="0" y1="1" x2="0" y2="0">
+          <linearGradient id="asphaltGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#0e172a" />
+            <stop offset="100%" stopColor="#1e293b" />
+          </linearGradient>
+          <linearGradient id="riskHorizGrad" x1="0" y1="0" x2="1" y2="0">
             <stop offset="0%" stopColor="#10b981" />
             <stop offset="55%" stopColor="#f59e0b" />
             <stop offset="100%" stopColor="#f43f5e" />
           </linearGradient>
         </defs>
 
-        {/* Left Info Column inside Canvas */}
-        <g>
-          <text x={14} y={24} fontSize={10} fill="#94a3b8" className="font-sans font-semibold">
-            MÔ PHỎNG TÌNH HUỐNG
-          </text>
-          <text x={14} y={44} fontSize={16} fill="#67e8f9" className="font-mono font-bold">
-            {frame.ego_kmh.toFixed(0)} km/h
-          </text>
-          <text x={14} y={60} fontSize={10.5} fill="#cbd5e1" className="font-sans">
-            Quanh xe: {frame.n_veh} phương tiện
-          </text>
-          <text x={14} y={76} fontSize={10.5} fill="#94a3b8" className="font-sans">
-            {activeCase.night_score >= 0.45 ? "Ánh sáng: Ban đêm" : "Ánh sáng: Ban ngày"}
-          </text>
+        {/* Sky & Horizon Glow */}
+        <rect x={0} y={0} width={w} height={horizonY} fill="url(#skyGrad)" />
+        <line x1={0} y1={horizonY} x2={w} y2={horizonY} stroke="#334155" strokeWidth={1} />
 
-          {/* Countdown or Safe badge */}
-          <rect
-            x={14}
-            y={94}
-            width={146}
-            height={52}
-            rx={10}
-            fill={activeCase.target === 1 ? "rgba(244,63,94,0.10)" : "rgba(16,185,129,0.10)"}
-            stroke={activeCase.target === 1 ? "rgba(244,63,94,0.35)" : "rgba(16,185,129,0.35)"}
-          />
-          <text x={24} y={113} fontSize={9.5} fill="#94a3b8" className="font-sans">
-            {activeCase.target === 1 ? "Đếm ngược tới va chạm" : "Nhãn thật video"}
-          </text>
-          <text
-            x={24}
-            y={134}
-            fontSize={14}
-            fill={activeCase.target === 1 ? "#fda4af" : "#6ee7b7"}
-            className="font-mono font-bold"
-          >
-            {ttcRemain !== null ? `Còn ${ttcRemain.toFixed(2)} giây` : "Chuyến đi an toàn"}
-          </text>
-        </g>
+        {/* Ground & 3-Lane Perspective Road */}
+        <rect x={0} y={horizonY} width={w} height={h - horizonY} fill="#070c17" />
+        <polygon points={`${cx - 88},${horizonY} ${cx + 88},${horizonY} ${w - 30},${groundY} 30,${groundY}`} fill="url(#asphaltGrad)" />
 
-        {/* Center 3-Lane Top-Down Highway */}
-        <rect x={roadLeft} y={8} width={roadW} height={h - 16} rx={12} fill="url(#roadSurface)" stroke="#334155" strokeWidth={1.2} />
-        {/* Road edge lines */}
-        <line x1={roadLeft + 8} y1={14} x2={roadLeft + 8} y2={h - 14} stroke="#475569" strokeWidth={1.5} />
-        <line x1={roadRight - 8} y1={14} x2={roadRight - 8} y2={h - 14} stroke="#475569" strokeWidth={1.5} />
-        {/* Moving dashed lane dividers */}
+        {/* Outer Highway Guardrails */}
+        <line x1={cx - 88} y1={horizonY} x2={30} y2={groundY} stroke="#475569" strokeWidth={2} />
+        <line x1={cx + 88} y1={horizonY} x2={w - 30} y2={groundY} stroke="#475569" strokeWidth={2} />
+
+        {/* Animated Perspective Lane Dividers */}
         <line
-          x1={roadLeft + laneW}
-          y1={14}
-          x2={roadLeft + laneW}
-          y2={h - 14}
-          stroke="#64748b"
-          strokeWidth={1.5}
-          strokeDasharray="12 16"
-          strokeDashoffset={-Number(dashOffset)}
+          x1={cx - 30}
+          y1={horizonY}
+          x2={cx - 122}
+          y2={groundY}
+          stroke="#94a3b8"
+          strokeOpacity={0.65}
+          strokeWidth={2}
+          strokeDasharray="16 18"
+          strokeDashoffset={-Number(dashShift)}
         />
         <line
-          x1={roadLeft + 2 * laneW}
-          y1={14}
-          x2={roadLeft + 2 * laneW}
-          y2={h - 14}
-          stroke="#64748b"
-          strokeWidth={1.5}
-          strokeDasharray="12 16"
-          strokeDashoffset={-Number(dashOffset)}
+          x1={cx + 30}
+          y1={horizonY}
+          x2={cx + 122}
+          y2={groundY}
+          stroke="#94a3b8"
+          strokeOpacity={0.65}
+          strokeWidth={2}
+          strokeDasharray="16 18"
+          strokeDashoffset={-Number(dashShift)}
         />
 
-        {/* Ego Forward Radar / Safety Corridor */}
+        {/* Ego Active Safety Carpet (stops cleanly at lead car's tires!) */}
         <polygon
-          points={`${centerX - 24},${egoY} ${centerX - 38},${showLead ? leadY + 26 : 16} ${centerX + 38},${showLead ? leadY + 26 : 16} ${centerX + 24},${egoY}`}
-          fill={coneFill}
-          stroke={coneStroke}
-          strokeWidth={1.2}
-          strokeDasharray="4 4"
+          points={`${cx - 98},${groundY} ${cx - (26 + nearFrac * 42)},${showLead ? leadY + 12 * leadScale : horizonY + 8} ${cx + (26 + nearFrac * 42)},${showLead ? leadY + 12 * leadScale : horizonY + 8} ${cx + 98},${groundY}`}
+          fill={accentFill}
+          stroke={accent}
+          strokeWidth={1.6}
         />
 
-        {/* Ambient Left-Lane Car when surrounding traffic >= 3 */}
-        {frame.n_veh >= 3 && (
-          <g opacity={0.7}>
-            <rect x={roadLeft + laneW * 0.5 - 12} y={54} width={24} height={36} rx={6} fill="#334155" stroke="#64748b" strokeWidth={1.2} />
-            <rect x={roadLeft + laneW * 0.5 - 9} y={62} width={18} height={10} rx={2} fill="#0f172a" />
-          </g>
-        )}
+        {/* Ambient Traffic in Left/Right Adjacent Lanes (shows busy traffic staying safe!) */}
+        {frame.n_veh >= 3 && renderCar(cx - 135, 112, 0.62, "#334155", "#64748b", false)}
+        {frame.n_veh >= 5 && !showCutin && renderCar(cx + 145, 126, 0.70, "#334155", "#64748b", false)}
 
-        {/* Ambient Right-Lane Car when surrounding traffic >= 5 and no cut-in */}
-        {frame.n_veh >= 5 && !showCutin && (
-          <g opacity={0.7}>
-            <rect x={roadLeft + laneW * 2.5 - 12} y={76} width={24} height={36} rx={6} fill="#334155" stroke="#64748b" strokeWidth={1.2} />
-            <rect x={roadLeft + laneW * 2.5 - 9} y={84} width={18} height={10} rx={2} fill="#0f172a" />
-          </g>
-        )}
-
-        {/* Front Lead Vehicle in Ego Lane */}
-        {showLead && (
-          <g>
-            {/* Distance measurement line */}
-            <line x1={centerX} y1={leadY + 34} x2={centerX} y2={egoY - 3} stroke={coneStroke} strokeWidth={1.2} strokeDasharray="3 3" />
-            <rect x={centerX - 14} y={leadY} width={28} height={34} rx={6} fill="#475569" stroke={brakeActive ? "#f43f5e" : "#94a3b8"} strokeWidth={1.6} />
-            <rect x={centerX - 10} y={leadY + 8} width={20} height={10} rx={2} fill="#0f172a" />
-            {/* Rear brake lights glow when braking */}
-            <rect x={centerX - 12} y={leadY + 30} width={7} height={3.5} rx={1.5} fill={brakeActive ? "#ef4444" : "#64748b"} />
-            <rect x={centerX + 5} y={leadY + 30} width={7} height={3.5} rx={1.5} fill={brakeActive ? "#ef4444" : "#64748b"} />
-            {/* Crisp Distance Tag */}
-            <rect x={centerX + 18} y={leadY + 7} width={58} height={18} rx={5} fill="#0b1120" stroke="#334155" />
-            <text x={centerX + 47} y={leadY + 19} textAnchor="middle" fontSize={10} fill="#e2e8f0" className="font-mono font-bold">
-              {frame.min_dist_m !== null ? `${frame.min_dist_m.toFixed(0)}m` : "Trước"}
-            </text>
-            {brakeActive && (
-              <text x={centerX} y={leadY - 4} textAnchor="middle" fontSize={9} fill="#fda4af" className="font-sans font-bold">
-                ĐÈN PHANH
-              </text>
-            )}
-          </g>
-        )}
-
-        {/* Sudden Cut-In Vehicle Sliding Inward */}
-        {showCutin && (
-          <g>
-            <line x1={cutinX - 14} y1={cutinY + 16} x2={centerX + 16} y2={cutinY + 8} stroke="#fbbf24" strokeWidth={2} strokeDasharray="4 3" />
-            <rect x={cutinX - 13} y={cutinY} width={26} height={34} rx={6} fill="#78350f" stroke="#fbbf24" strokeWidth={1.8} />
-            <text x={cutinX} y={cutinY - 4} textAnchor="middle" fontSize={9} fill="#fde68a" className="font-sans font-bold">
-              TẠT ĐẦU
-            </text>
-          </g>
-        )}
-
-        {/* V2V Converging Indicator Ahead */}
+        {/* V2V Converging Alert Pair Ahead */}
         {showV2V && (
           <g>
-            <circle cx={roadLeft + laneW * 0.65} cy={30} r={10} fill="rgba(244,63,94,0.22)" stroke="#f43f5e" strokeWidth={1.6} />
-            <text x={roadLeft + laneW * 0.65} y={33} textAnchor="middle" fontSize={8.5} fill="#fecdd3" className="font-mono font-bold">
-              V2V
+            {renderCar(cx - 72, horizonY + 28, 0.48, "#475569", "#f43f5e", true)}
+            <line x1={cx - 56} y1={horizonY + 28} x2={cx - 10} y2={horizonY + 26} stroke="#f43f5e" strokeWidth={2} strokeDasharray="4 3" />
+            <circle cx={cx - 34} cy={horizonY + 26} r={10} fill="rgba(244,63,94,0.28)" stroke="#fda4af" strokeWidth={1.6} />
+            <rect x={cx - 132} y={horizonY + 4} width={92} height={15} rx={4} fill="#be123c" />
+            <text x={cx - 86} y={horizonY + 14.5} textAnchor="middle" fontSize={8.5} fill="#ffffff" className="font-sans font-bold">
+              2 XE SẮP VA CHẠM
             </text>
           </g>
         )}
 
-        {/* Ego Vehicle (Our Car) */}
-        <g>
-          <rect x={centerX - 15} y={egoY} width={30} height={36} rx={7} fill="#0891b2" stroke="#67e8f9" strokeWidth={2} />
-          <rect x={centerX - 10} y={egoY + 8} width={20} height={11} rx={2.5} fill="#042f2e" />
-          <text x={centerX} y={egoY + 30} textAnchor="middle" fontSize={8.5} fill="#ecfeff" className="font-sans font-bold">
-            XE MÌNH
-          </text>
-        </g>
+        {/* Lead Vehicle Ahead in Ego Lane */}
+        {showLead &&
+          renderCar(
+            cx,
+            leadY,
+            leadScale,
+            brakeActive ? "#7f1d1d" : "#475569",
+            brakeActive ? "#f43f5e" : accent,
+            brakeActive,
+            frame.min_dist_m !== null
+              ? `${frame.min_dist_m.toFixed(0)}m${brakeActive ? " · PHANH" : ""}`
+              : undefined
+          )}
 
-        {/* Right Side: Live Risk Thermometer synced with Threshold τ */}
-        <g>
-          <text x={gaugeX + 12} y={16} textAnchor="middle" fontSize={9.5} fill="#94a3b8" className="font-sans font-semibold">
-            RỦI RO
-          </text>
-          <rect x={gaugeX} y={gaugeY} width={24} height={gaugeH} rx={7} fill="#0f172a" stroke="#334155" />
-          <rect
-            x={gaugeX + 3}
-            y={gaugeY + (gaugeH - fillH)}
-            width={18}
-            height={Math.max(4, fillH)}
-            rx={5}
-            fill="url(#riskVertGrad)"
-          />
-          {/* Threshold marker line + non-overlapping bottom caption */}
-          <line x1={gaugeX - 6} y1={thrY} x2={gaugeX + 30} y2={thrY} stroke="#fbbf24" strokeWidth={2} />
-          <text x={gaugeX + 12} y={153} textAnchor="middle" fontSize={9.5} fill="#fcd34d" className="font-mono font-bold">
-            τ {(threshold * 100).toFixed(0)}%
-          </text>
+        {/* Distance & TTC Callout Pill Directly on the Road Carpet */}
+        {showLead && frame.min_dist_m !== null && (
+          <g>
+            <rect x={cx - 68} y={Math.min(166, leadY + 24 * leadScale + 6)} width={136} height={19} rx={6} fill="rgba(5,8,17,0.88)" stroke={accent} strokeWidth={1} />
+            <text
+              x={cx}
+              y={Math.min(166, leadY + 24 * leadScale + 6) + 13}
+              textAnchor="middle"
+              fontSize={10}
+              fill="#f8fafc"
+              className="font-mono font-bold"
+            >
+              {frame.min_ttc_s !== null
+                ? `Cách ${frame.min_dist_m.toFixed(1)}m · TTC ${frame.min_ttc_s.toFixed(1)}s`
+                : `Khoảng cách ${frame.min_dist_m.toFixed(1)}m`}
+            </text>
+          </g>
+        )}
 
-          {/* Current Risk & Decision Callout */}
-          <text
-            x={576}
-            y={48}
-            fontSize={24}
-            fill={status === "danger" ? "#fb7185" : status === "caution" ? "#fcd34d" : "#6ee7b7"}
-            className="font-mono font-bold"
-          >
-            {(frame.p_v2 * 100).toFixed(1)}%
-          </text>
-          <rect
-            x={576}
-            y={60}
-            width={126}
-            height={28}
-            rx={8}
-            fill={status === "danger" ? "#e11d48" : status === "caution" ? "#f59e0b" : "rgba(16,185,129,0.18)"}
-            stroke={status === "safe" ? "#34d399" : "none"}
-          />
-          <text
-            x={639}
-            y={78}
-            textAnchor="middle"
-            fontSize={11}
-            fill={status === "caution" ? "#020617" : "#ffffff"}
-            className="font-sans font-bold"
-          >
-            {status === "danger" ? "BÁO NGUY HIỂM" : status === "caution" ? "CHÚ Ý SỚM" : "AN TOÀN"}
-          </text>
-          <text x={576} y={108} fontSize={10} fill="#94a3b8" className="font-sans">
-            AI cũ (TSM): {(frame.p_tsm * 100).toFixed(0)}%
-          </text>
-          <text x={576} y={125} fontSize={10} fill="#cbd5e1" className="font-sans">
-            {frame.min_ttc_s !== null ? `TTC ước lượng: ${frame.min_ttc_s.toFixed(1)}s` : "Chưa có va chạm gần"}
-          </text>
-        </g>
+        {/* Sudden Cut-In Vehicle Sliding Across Right Lane Line */}
+        {showCutin && (
+          <g>
+            <path
+              d={`M ${(cutinX - 18).toFixed(0)} ${(cutinY + 4).toFixed(0)} Q ${(cx + 42).toFixed(0)} ${(cutinY - 8).toFixed(0)} ${(cx + 12).toFixed(0)} ${(cutinY + 6).toFixed(0)}`}
+              fill="none"
+              stroke="#fbbf24"
+              strokeWidth={2.5}
+              strokeDasharray="5 3"
+            />
+            {renderCar(cutinX, cutinY, cutinScale, "#78350f", "#fbbf24", false, "TẠT ĐẦU")}
+          </g>
+        )}
+
+        {/* Ego Hood Silhouette at Bottom Center (Driver POV Anchor) */}
+        <path d={`M ${cx - 110} ${groundY} Q ${cx} ${groundY - 18} ${cx + 110} ${groundY} Z`} fill="#0f172a" stroke="#38bdf8" strokeWidth={1.6} />
+        <text x={cx} y={groundY - 3} textAnchor="middle" fontSize={9} fill="#7dd3fc" className="font-sans font-bold tracking-wider">
+          XE CỦA BẠN
+        </text>
+
+        {/* Top-Left Compact Telemetry Pill */}
+        <rect x={12} y={10} width={224} height={38} rx={9} fill="rgba(5,8,17,0.86)" stroke="#1e293b" />
+        <text x={22} y={26} fontSize={12} fill="#67e8f9" className="font-mono font-bold">
+          {frame.ego_kmh.toFixed(0)} km/h
+        </text>
+        <text x={86} y={26} fontSize={10.5} fill="#cbd5e1" className="font-sans">
+          · {frame.n_veh} xe · {isNight ? "Ban đêm" : "Ban ngày"}
+        </text>
+        <text x={22} y={41} fontSize={10} fill={activeCase.target === 1 ? "#fda4af" : "#6ee7b7"} className="font-mono font-semibold">
+          {ttcRemain !== null ? `Còn ${ttcRemain.toFixed(2)}s tới va chạm` : "Nhãn thật: Chuyến đi an toàn"}
+        </text>
+
+        {/* Top-Right Crisp Live Decision Pill */}
+        <rect
+          x={w - 224}
+          y={10}
+          width={212}
+          height={38}
+          rx={9}
+          fill={status === "danger" ? "rgba(190,18,60,0.92)" : status === "caution" ? "rgba(217,119,6,0.92)" : "rgba(5,8,17,0.88)"}
+          stroke={accent}
+          strokeWidth={1.2}
+        />
+        <text x={w - 212} y={26} fontSize={11} fill="#ffffff" className="font-sans font-bold">
+          {status === "danger" ? "BÁO NGUY HIỂM" : status === "caution" ? "CHÚ Ý SỚM" : "ĐANG AN TOÀN"}
+        </text>
+        <text x={w - 22} y={28} textAnchor="end" fontSize={15} fill="#ffffff" className="font-mono font-bold">
+          {(frame.p_v2 * 100).toFixed(1)}%
+        </text>
+        <text x={w - 212} y={41} fontSize={9.5} fill="rgba(241,245,249,0.88)" className="font-mono">
+          Ngưỡng {(threshold * 100).toFixed(0)}% · AI cũ {(frame.p_tsm * 100).toFixed(0)}%
+        </text>
+
+        {/* Bottom Sleek Risk Progress Bar with Live Threshold Marker */}
+        <rect x={barX} y={barY} width={barW} height={8} rx={4} fill="#0f172a" />
+        <rect x={barX} y={barY} width={Math.max(4, riskPx)} height={8} rx={4} fill="url(#riskHorizGrad)" />
+        <line x1={thrPx} y1={barY - 3} x2={thrPx} y2={barY + 11} stroke="#fbbf24" strokeWidth={2.2} />
       </svg>
     </div>
   );
