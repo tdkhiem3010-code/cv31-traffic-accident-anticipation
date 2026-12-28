@@ -402,10 +402,10 @@ function RoadScenarioReplay({
             rx={5}
             fill="url(#riskVertGrad)"
           />
-          {/* Threshold marker line */}
+          {/* Threshold marker line + non-overlapping bottom caption */}
           <line x1={gaugeX - 6} y1={thrY} x2={gaugeX + 30} y2={thrY} stroke="#fbbf24" strokeWidth={2} />
-          <text x={gaugeX + 35} y={thrY + 3.5} fontSize={10} fill="#fcd34d" className="font-mono font-bold">
-            Ngưỡng {(threshold * 100).toFixed(0)}%
+          <text x={gaugeX + 12} y={153} textAnchor="middle" fontSize={9.5} fill="#fcd34d" className="font-mono font-bold">
+            τ {(threshold * 100).toFixed(0)}%
           </text>
 
           {/* Current Risk & Decision Callout */}
