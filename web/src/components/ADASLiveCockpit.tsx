@@ -261,10 +261,10 @@ function drawADASHud(
       frame.corridor_poly && frame.corridor_poly.length >= 4
         ? frame.corridor_poly
         : ([
-            [0.26, 0.98],
-            [0.452, 0.44],
-            [0.548, 0.44],
-            [0.74, 0.98],
+            [0.27, 0.93],
+            [0.458, 0.60],
+            [0.542, 0.60],
+            [0.73, 0.93],
           ] as [number, number][]);
 
     ctx.save();

@@ -118,18 +118,20 @@ class MetricDepth3DEstimator:
 
     @staticmethod
     def estimate_road_horizon_y(depth_map: np.ndarray) -> float | None:
-        """Estimate normalized road vanishing-point Y from central 3D depth transition to far horizon."""
+        """Estimate normalized road vanishing-point Y from central 3D depth transition (works even in snow/fog)."""
         dh, dw = depth_map.shape[:2]
-        strip = depth_map[int(dh * 0.38) : int(dh * 0.72), int(dw * 0.30) : int(dw * 0.70)]
+        y_start = int(dh * 0.40)
+        y_end = int(dh * 0.76)
+        strip = depth_map[y_start:y_end, int(dw * 0.30) : int(dw * 0.70)]
         if strip.size == 0:
             return None
         row_med = np.median(strip, axis=1)
-        # Scan upward from bottom of band to find where flat road reaches distant horizon (> 42m)
-        far_rows = np.where(row_med >= 42.0)[0]
+        far_thr = min(42.0, max(20.0, float(np.max(row_med)) * 0.85))
+        far_rows = np.where(row_med >= far_thr)[0]
         if len(far_rows) == 0:
             return None
-        y_idx = int(dh * 0.38) + int(far_rows[-1])
-        return float(np.clip(y_idx / max(float(dh), 1.0), 0.45, 0.66))
+        y_idx = y_start + int(far_rows[-1])
+        return float(np.clip(y_idx / max(float(dh), 1.0), 0.46, 0.72))
 
     def detect_unknown_3d_obstacle(
         self,

@@ -622,19 +622,19 @@ class ADASObjectEngine:
         far_y2s = [
             d[3] / img_h
             for d in dets
-            if (0.012 * img_h <= (d[3] - d[1]) <= 0.090 * img_h)
-            and (0.36 * img_h <= d[3] <= 0.72 * img_h)
-            and (0.10 * img_w <= 0.5 * (d[0] + d[2]) <= 0.90 * img_w)
+            if (0.012 * img_h <= (d[3] - d[1]) <= 0.095 * img_h)
+            and (0.38 * img_h <= d[3] <= 0.76 * img_h)
+            and (0.08 * img_w <= 0.5 * (d[0] + d[2]) <= 0.92 * img_w)
         ]
         h_est: float | None = None
-        if len(far_y2s) >= 2:
-            h_est = float(np.clip(float(np.median(far_y2s)) - 0.015, 0.45, 0.66))
+        if len(far_y2s) >= 1:
+            h_est = float(np.clip(float(np.median(far_y2s)) - 0.012, 0.46, 0.72))
         elif depth_map is not None and getattr(self, "depth_3d", None) is not None:
             h_est = self.depth_3d.estimate_road_horizon_y(depth_map)
         if h_est is not None:
             h_updates = int(getattr(self, "_horizon_updates", 0))
-            h_alpha = 0.28 if h_updates < 6 else 0.08
-            self.horizon_y = float(h_alpha * h_est + (1.0 - h_alpha) * float(getattr(self, "horizon_y", 0.55)))
+            h_alpha = 0.32 if h_updates < 6 else 0.10
+            self.horizon_y = float(h_alpha * h_est + (1.0 - h_alpha) * float(getattr(self, "horizon_y", 0.58)))
             self._horizon_updates = h_updates + 1
 
         # 2. Global Motion Compensation (GMC), Ego Speed/Yaw, & Environment (Night / Rain-Fog / Glare)
@@ -673,6 +673,7 @@ class ADASObjectEngine:
         n_ego_corridor = 0
         n_close_15m = 0
         min_dist_ego = 120.0
+        lead_y_stop: float | None = None
         min_ttc_ego = 10.0
         max_exp_rate = 0.0
         max_closing_ego = 0.0
@@ -725,6 +726,9 @@ class ADASObjectEngine:
             if in_ego_lane:
                 n_ego_corridor += 1
                 min_dist_ego = min(min_dist_ego, obs.dist_m)
+                if obs.dist_m <= 45.0:
+                    y2_norm = float(np.clip(obs.y2 / max(float(img_h), 1.0), 0.48, 0.86))
+                    lead_y_stop = y2_norm if lead_y_stop is None else max(lead_y_stop, y2_norm)
 
             # Detect rear brake-light flare on vehicles ahead within 65m
             if obs.dist_m <= 65.0 and abs(rel_x_lane) <= 6.0 and st.cls_id in (2, 5, 7):
@@ -1561,7 +1565,9 @@ class ADASObjectEngine:
                 "night_score": env["night_score"],
                 "fog_rain_score": env["fog_rain_score"],
             },
-            "corridor_poly": build_curved_corridor_polygon(ego_yaw, horizon_y=float(getattr(self, "horizon_y", 0.55))),
+            "corridor_poly": build_curved_corridor_polygon(
+                ego_yaw, horizon_y=float(getattr(self, "horizon_y", 0.58)), lead_y_stop=lead_y_stop
+            ),
             "caution_threshold": round(caution_threshold, 3),
             "danger_threshold": round(danger_threshold, 3),
             "tracks": tracks_out,

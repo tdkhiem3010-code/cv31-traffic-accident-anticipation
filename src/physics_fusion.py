@@ -252,7 +252,7 @@ class EgoMotionAndEnvEstimator:
 
                     # Turn-immune forward ego speed from PURE VERTICAL downward road flow below camera horizon!
                     # Exclude static dashboard/hood (y >= 0.80) & sky above horizon_y so reflections don't lock speed to 5 km/h.
-                    h_norm = float(np.clip(self.horizon_y if horizon_y is None else horizon_y, 0.44, 0.66))
+                    h_norm = float(np.clip(self.horizon_y if horizon_y is None else horizon_y, 0.46, 0.72))
                     vp_y = sh * (h_norm - 0.04)
                     ground = (p0[:, 1] >= sh * max(0.50, h_norm + 0.02)) & (p0[:, 1] < sh * 0.80)
                     if np.sum(ground) >= 4:
@@ -391,18 +391,27 @@ def merge_full_and_horizon_detections(
     return kept
 
 
-def build_curved_corridor_polygon(ego_yaw_rad_s: float, horizon_y: float = 0.56) -> list[list[float]]:
-    """Return normalized 8-point curved ego-lane corridor anchored cleanly to the camera's live road horizon."""
-    y_bot = 0.94
-    y_top = float(np.clip(horizon_y + 0.015, 0.46, 0.68))
-    span = max(0.18, y_bot - y_top)
+def build_curved_corridor_polygon(
+    ego_yaw_rad_s: float, horizon_y: float = 0.58, lead_y_stop: float | None = None
+) -> list[list[float]]:
+    """Return normalized 8-point curved ego-lane carpet flat on the road, stopping cleanly at horizon or lead vehicle tires."""
+    y_bot = 0.93
+    y_top = float(np.clip(horizon_y + 0.015, 0.48, 0.74))
+    if lead_y_stop is not None:
+        # Stop the lane carpet right under the lead vehicle's rear tires instead of painting over its body/sky
+        y_top = float(np.clip(max(y_top, lead_y_stop), 0.48, 0.84))
+    span = max(0.09, y_bot - y_top)
+    # Scale top half-width proportionally to how close y_top is to y_bot (preserves true road perspective!)
+    full_span = max(0.18, y_bot - float(np.clip(horizon_y + 0.015, 0.48, 0.74)))
+    reach_frac = float(np.clip(span / full_span, 0.25, 1.0))
     bend = float(np.clip(ego_yaw_rad_s * 0.16, -0.14, 0.14))
     left_pts = []
     right_pts = []
     for f in (0.0, 0.35, 0.70, 1.0):
+        ff = f * reach_frac
         y = y_bot - f * span
-        half_w = 0.23 * (1.0 - f) + 0.042 * f
-        cx = 0.50 + bend * (f * f)
+        half_w = 0.23 * (1.0 - ff) + 0.042 * ff
+        cx = 0.50 + bend * (ff * ff)
         left_pts.append([round(float(np.clip(cx - half_w, 0.02, 0.98)), 4), round(y, 4)])
         right_pts.append([round(float(np.clip(cx + half_w, 0.02, 0.98)), 4), round(y, 4)])
     return left_pts + list(reversed(right_pts))

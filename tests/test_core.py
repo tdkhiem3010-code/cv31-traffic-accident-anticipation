@@ -405,6 +405,13 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
     min_corridor_y = min(pt[1] for pt in out["corridor_poly"])
     assert 0.59 <= min_corridor_y <= 0.66, f"Auto-horizon failed to lock onto road at ~0.63: min_y={min_corridor_y}"
 
+    # 9B. Lead vehicle in ego lane clips corridor right at its rear tires (never paints up over a truck's tailgate!)
+    lead_truck = (540.0, img_h * 0.46, 740.0, img_h * 0.72, 7, 0.90, False)
+    eng._detect_with_far_scan = lambda fr, use_far_scan, d=far_cars + [lead_truck]: d  # type: ignore[method-assign]
+    out_clip = eng.step_frame(blank, t_sec=0.9, enable_deep_fusion=False)
+    min_clip_y = min(pt[1] for pt in out_clip["corridor_poly"])
+    assert min_clip_y >= 0.71, f"Corridor painted over lead truck tailgate instead of stopping at tires (0.72): {min_clip_y}"
+
     # 10. Active cross-over cut-in CONTINUITY: SUV starts outside lane (+3.2m), crosses RIGHT into our nose (+0.9m @ 8m)
     #     with nearly matching longitudinal speed -> MUST stay RED DANGER even AFTER crossing in_ego_lane!
     eng.reset()
