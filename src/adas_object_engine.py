@@ -720,7 +720,8 @@ class ADASObjectEngine:
             veh_half_w = 0.5 * float(info["width_m"])
             inner_edge_x = abs(rel_x_lane) - veh_half_w
             in_ego_lane = (abs(rel_x_lane) <= 1.50) or (inner_edge_x <= 0.72)
-            if (not in_ego_lane) and abs(rel_x_lane) >= 1.75:
+            # Lock 5B: Only mark was_outside_lane when clearly in an adjacent lane (>= 2.35m), never bridge curve jitter!
+            if (not in_ego_lane) and abs(rel_x_lane) >= 2.35 and inner_edge_x >= 1.35:
                 st.was_outside_lane = True
 
             if in_ego_lane:
@@ -731,7 +732,7 @@ class ADASObjectEngine:
                     lead_y_stop = y2_norm if lead_y_stop is None else max(lead_y_stop, y2_norm)
 
             # Detect rear brake-light flare on vehicles ahead within 65m
-            if obs.dist_m <= 65.0 and abs(rel_x_lane) <= 6.0 and st.cls_id in (2, 5, 7):
+            if obs.dist_m <= 65.0 and abs(rel_x_lane) <= 5.0 and st.cls_id in (2, 5, 7):
                 cue, new_ema = detect_brake_light_cue(
                     frame_bgr, obs.x1, obs.y1, obs.x2, obs.y2, st.red_ema, night_score=night_s
                 )
@@ -740,11 +741,8 @@ class ADASObjectEngine:
             else:
                 st.brake_cue *= 0.7
 
-            if st.brake_cue >= 0.45 and obs.dist_m <= 45.0:
+            if st.brake_cue >= 0.48 and obs.dist_m <= 45.0 and abs(rel_x_lane) <= 3.6:
                 n_braking_ahead += 1
-            if obs.dist_m >= 12.0 and obs.dist_m <= 65.0 and abs(rel_x_lane) <= 6.0:
-                if st.brake_cue >= 0.42 or st.ema_az < -2.0:
-                    n_chain_braking += 1
             if in_ego_lane:
                 max_brake_cue = max(max_brake_cue, st.brake_cue)
 
@@ -783,54 +781,82 @@ class ADASObjectEngine:
             kin_map[tid] = kin
             rel_speeds.append(min(40.0, abs(kin["vz_m"]) + abs(kin["vx_m"])))
 
-            # World-ground longitudinal velocity: > +1.5 same-dir, ~0 stopped, < -2.0 oncoming!
+            # World-ground longitudinal velocity: > +1.5 same-dir, ~0 stopped, < -4.5 oncoming opposite lane!
             closing_v = -kin["vz_m"]
             vz_world = kin["vz_m"] + ego_speed
+            not_clipped = (obs.y2 < img_h * 0.96) and (obs.x1 > img_w * 0.02) and (obs.x2 < img_w * 0.98)
+            exp_rate = max(kin["dh_rel"], 0.72 * kin["dw_rel"]) if not_clipped else kin["dw_rel"]
 
-            # Verify consistent inward lateral motion (longer 1.6s lookahead catches sudden cut-ins earlier & farther!)
+            # Scenario 11 (Chain-Reaction Braking): strictly SAME-DIRECTION cars ahead (never oncoming opposite lanes!)
+            if (
+                10.0 <= obs.dist_m <= 60.0
+                and abs(rel_x_lane) <= 3.6
+                and vz_world >= -1.0
+                and st.cls_id in (2, 5, 7)
+            ):
+                clean_brake_light = (st.brake_cue >= 0.55) and (env["glare_score"] < 0.40)
+                real_hard_decel = (st.ema_az < -2.8) and (closing_v >= 1.8) and (exp_rate >= 0.06)
+                if clean_brake_light or real_hard_decel:
+                    n_chain_braking += 1
+
+            # Lock 5A & 5B: Camera-yaw-compensated lateral velocity + true screen-space inward pixel motion!
+            # Cancels fake lateral velocity caused by curved roads/bridges and kills perspective shrink on oncoming left-lane cars.
+            yaw_comp_vx = ego_yaw * obs.dist_m
+            true_vx_m = kin["vx_m"] + yaw_comp_vx
             hist_vx = 0.0
             hist_inward_v = 0.0
             if len(st.history) >= 2:
                 h_old = st.history[-3] if len(st.history) >= 3 else st.history[-2]
                 h_dt = max(0.05, obs.t - h_old.t)
-                hist_vx = (obs.x_m - h_old.x_m) / h_dt
+                hist_vx = ((obs.x_m - h_old.x_m) / h_dt) + yaw_comp_vx
                 hist_inward_v = (-hist_vx if rel_x_lane > 0 else hist_vx)
-            inward_vx = (-kin["vx_m"] if rel_x_lane > 0 else kin["vx_m"])
-            min_cutin_v = 0.70 if st.cls_id in (0, 1) else (0.80 if ego_speed >= 4.5 else 1.00)
-            pred_rel_x_16 = rel_x_lane + kin["vx_m"] * 1.6
-            pred_inner_edge_16 = abs(pred_rel_x_16) - veh_half_w
-            min_hits_cutin = 2 if obs.dist_m <= 30.0 else 3
+            inward_vx = (-true_vx_m if rel_x_lane > 0 else true_vx_m)
 
-            # Genuine lane violation / sudden cut-in BEFORE crossing the lane line
+            px_scale = max(0.5, img_w / 1280.0)
+            inward_vx_px = (-kin["vx_px"] if rel_x_lane > 0 else kin["vx_px"])
+            outer_edge_clipped = (rel_x_lane < 0 and obs.x1 <= img_w * 0.012) or (rel_x_lane > 0 and obs.x2 >= img_w * 0.988)
+            is_opposite_oncoming = (not in_ego_lane) and (vz_world < -4.5)
+
+            min_cutin_v = 0.70 if st.cls_id in (0, 1) else (0.85 if ego_speed >= 4.5 else 1.05)
+            pred_rel_x_16 = rel_x_lane + true_vx_m * 1.6
+            pred_inner_edge_16 = abs(pred_rel_x_16) - veh_half_w
+            min_hits_cutin = 2 if obs.dist_m <= 28.0 else 3
+
+            # Genuine lane violation / sudden cut-in BEFORE crossing the lane line (requires real inward pixel motion!)
             entering_ego_lane = (
                 (not in_ego_lane)
+                and (not is_opposite_oncoming)
+                and (not outer_edge_clipped)
                 and (st.hits >= min_hits_cutin)
                 and (abs(rel_x_lane) <= 6.5)
                 and (pred_inner_edge_16 <= 0.95)
                 and (inward_vx >= min_cutin_v)
-                and (hist_inward_v >= 0.35 * min_cutin_v)
+                and (hist_inward_v >= 0.40 * min_cutin_v)
+                and (inward_vx_px >= 14.0 * px_scale)
             )
-            # Active cut-in CONTINUITY: do NOT go blind the moment a cutting-in car crosses into our lane!
+            # Active cut-in CONTINUITY: ONLY for vehicles that genuinely originated in an adjacent lane (>= 2.35m)
+            # or active cut-in window — NEVER fires on a steady lead car driving straight ahead!
             crossing_into_lane = (
                 in_ego_lane
                 and (st.was_outside_lane or (t_sec <= st.cutin_until_t))
                 and (st.hits >= 2)
-                and (obs.dist_m <= 36.0)
-                and (abs(ego_yaw) < 0.30)
-                and (abs(kin["vx_m"]) >= 0.65 or obs.dist_m <= 16.0)
+                and (obs.dist_m <= 26.0)
+                and (abs(ego_yaw) < 0.25)
+                and (
+                    (inward_vx >= 0.85 and inward_vx_px >= 10.0 * px_scale)
+                    or (t_sec <= st.cutin_until_t and obs.dist_m <= 16.0 and abs(true_vx_m) >= 0.65)
+                )
             )
-            # Close-range sudden swerve across our nose even if track spawned near the lane divider
+            # Close-range sudden swerve across our nose (strict lateral speed + pixel check prevents lead-car FP)
             sudden_close_swerve = (
                 in_ego_lane
                 and (st.hits >= 2)
-                and (obs.dist_m <= 15.0)
-                and (abs(ego_yaw) < 0.25)
-                and (abs(kin["vx_m"]) >= 1.65)
-                and (abs(hist_vx) >= 0.90)
+                and (obs.dist_m <= 14.0)
+                and (abs(ego_yaw) < 0.20)
+                and (abs(true_vx_m) >= 2.0)
+                and (abs(hist_vx) >= 1.2)
+                and (abs(kin["vx_px"]) >= 45.0 * px_scale)
             )
-
-            not_clipped = (obs.y2 < img_h * 0.96) and (obs.x1 > img_w * 0.02) and (obs.x2 < img_w * 0.98)
-            exp_rate = max(kin["dh_rel"], 0.72 * kin["dw_rel"]) if not_clipped else kin["dw_rel"]
 
             # Stopping-distance physics: check if a collision is actually physically possible at current speed!
             a_emg = 6.5 / weather_mult
@@ -1007,9 +1033,13 @@ class ADASObjectEngine:
                     )
 
             # 4E. Scenario 4: Cross-Traffic / T-Bone Intersection (3D BEV simultaneous intersection!)
-            # Checks if a vehicle coming from LEFT or RIGHT will occupy the same 3D (X, Z) point at the exact same t*
+            # Lock 5A: Excludes opposite-lane oncoming traffic (vz_world < -4.5) and outward-moving/clipped passing cars,
+            # while preserving true Constant-Bearing Decreasing-Range T-bone trajectories!
             if (
                 (not in_ego_lane)
+                and (not is_opposite_oncoming)
+                and (not outer_edge_clipped)
+                and (inward_vx_px >= -95.0 * px_scale)
                 and st.hits >= 3
                 and (1.5 <= abs(rel_x_lane) <= 22.0)
                 and (obs.dist_m <= 38.0)
@@ -1036,6 +1066,9 @@ class ADASObjectEngine:
             if (
                 (not in_ego_lane)
                 and (not entering_ego_lane)
+                and (not is_opposite_oncoming)
+                and (not outer_edge_clipped)
+                and (inward_vx_px >= 12.0 * px_scale)
                 and st.hits >= 4
                 and st.cls_id in (2, 5, 7)
                 and (1.5 <= abs(rel_x_lane) <= 5.2)
@@ -1353,7 +1386,7 @@ class ADASObjectEngine:
         self.ema_v2v = max(max_v2v_risk, 0.72 * max_v2v_risk + 0.28 * self.ema_v2v) if max_v2v_risk > self.ema_v2v else (0.42 * max_v2v_risk + 0.58 * self.ema_v2v)
         self.ema_deep = 0.58 * raw_deep + 0.42 * self.ema_deep
 
-        # Calibrated Final Risk Fusion + Lock 2 (Unified Kinetic Energy Gate) + Lock 4 (Wiper/Glare Spike Guard)
+        # Calibrated Final Risk Fusion + Lock 5C (AI Consensus Damper) + Lock 2 (Kinetic Gate) + Lock 4 (Glare Guard)
         if risk_ai_v2 is not None:
             hard_phys = max(
                 self.ema_ego
@@ -1371,6 +1404,18 @@ class ADASObjectEngine:
                 max_thw_hazard if max_thw_hazard >= 0.76 else max_thw_hazard * 0.78,
                 max_chain_risk,
             )
+            # Lock 5C: When trained Fusion v2 AI reads very safe (< 16%), prevent ambiguous far-range (> 16m)
+            # physics rules from escalating to red DANGER unless there is a verified imminent close hazard!
+            verified_close_emg = (
+                (min_ttc_ego <= 1.35 and min_dist_ego <= 22.0)
+                or (max_cutin_score >= 0.76 and min_dist_ego <= 16.0)
+                or (max_oncoming_score >= 0.50)
+                or (max_popout_risk >= 0.68)
+                or (max_v2v_risk >= 0.78)
+                or (float(unknown_obs["risk"]) >= 0.68)
+            )
+            if risk_ai_v2 < 0.16 and (not verified_close_emg):
+                hard_phys = min(hard_phys, 0.48)
             risk_total = float(np.clip(max(risk_ai_v2, hard_phys), 0.0, 0.99))
             deep_display = risk_ai_v2
         else:

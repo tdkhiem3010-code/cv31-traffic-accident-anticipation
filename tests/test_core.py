@@ -444,7 +444,32 @@ def test_adas_v2_false_alarm_and_cutin_gates() -> None:
         f"Cut-in falsely silenced by Lock 2 at low estimated ego speed: {out}"
     )
 
-    print("[PASS] All 12-scenario & 4-lock gates (3D lane, auto-horizon, cross-over cut-in, kinetic lock, T-bone, pop-out, slow turn) verified.")
+    # 12. Lock 5 Regression (48 km/h bridge cruise behind steady car + oncoming opposite-lane traffic -> MUST STAY SAFE!)
+    eng.reset()
+    def _bridge_env(frame_bgr, t_sec, det_boxes):
+        return {
+            "cam_dx": -6.0, "cam_dy": 0.0, "ego_yaw_rad_s": 0.08,
+            "ego_speed_mps": 13.3, "ego_kmh": 48.0, "ego_accel_mps2": 0.0,
+            "brightness": 0.62, "night_score": 0.0, "glare_score": 0.48, "fog_rain_score": 0.0,
+            "time_tag": "Ban ngày", "weather_tag": "Chói đèn", "road_tag": "Đô thị",
+        }
+    eng.env_est.step = _bridge_env  # type: ignore[method-assign]
+    for step in range(6):
+        # Lead car steady at 20m slightly shifting with bridge yaw + 3 oncoming cars in opposite left lane (-4.2m)!
+        lead = box_for(2, 1.3 - 0.16 * step, 20.0)
+        onc1 = box_for(2, -4.2, max(8.0, 32.0 - 4.8 * step))
+        onc2 = box_for(2, -4.5, max(12.0, 38.0 - 4.8 * step))
+        onc3 = box_for(2, -4.0, max(16.0, 44.0 - 4.8 * step))
+        dets = [lead, onc1, onc2, onc3]
+        eng._detect_with_far_scan = lambda fr, use_far_scan, d=dets: d  # type: ignore[method-assign]
+        out = eng.step_frame(blank, t_sec=step * 0.18, enable_deep_fusion=False)
+    assert out["level"] == 0, f"Bridge safe cruise with oncoming traffic triggered false alarm: {out}"
+    assert "PHANH DÂY CHUYỀN" not in out["hazard_tags"], f"Oncoming cars falsely triggered chain braking: {out}"
+    assert not any(tr["tag"] in ("CẮT LÀN", "CẮT NGANG NGÃ TƯ") for tr in out["tracks"]), (
+        f"Steady lead or oncoming left-lane car falsely flagged cut-in/T-bone: {out['tracks']}"
+    )
+
+    print("[PASS] All 12-scenario & 5-lock gates (3D lane, auto-horizon, cross-over cut-in, Lock 5 bridge/oncoming, kinetic lock, T-bone, pop-out, slow turn) verified.")
 
 
 if __name__ == "__main__":

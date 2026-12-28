@@ -267,7 +267,8 @@ class EgoMotionAndEnvEstimator:
                         stat_vert = float(np.median(vert_rates)) if is_turning else float(np.percentile(vert_rates, 72.0))
                         med_vert = float(np.clip(stat_vert, 0.0, 2.8))
                         turn_damp = 1.0 / (1.0 + 1.4 * max(0.0, abs(self.ego_yaw_rad_s) - 0.18))
-                        est_speed = float(np.clip(med_vert * 22.0 * turn_damp, 0.0, 36.0))
+                        # Calibrated for p72 ground flow (matches real ~48 km/h dashcam speed without 2x over-reading)
+                        est_speed = float(np.clip(med_vert * 13.0 * turn_damp, 0.0, 36.0))
                         self.prev_speed_mps = self.ego_speed_mps
                         self.ego_speed_mps = 0.40 * est_speed + 0.60 * self.ego_speed_mps
                         raw_acc = (self.ego_speed_mps - self.prev_speed_mps) / dt
