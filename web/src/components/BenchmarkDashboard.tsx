@@ -4,15 +4,11 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  ArrowRight,
   Award,
   CheckCircle2,
   Clock,
-  Cpu,
-  Database,
   Eye,
-  Gauge,
-  Layers,
+  Info,
   Pause,
   Play,
   Radar,
@@ -150,26 +146,18 @@ interface ExternalTestRow {
   mean_effective_fps: number;
 }
 
-const AUX_LABELS = [
-  "Đâm đuôi / TTC",
-  "Bám đuôi (THW)",
-  "Tạt đầu / Cắt làn",
-  "Va chạm V2V",
-  "Phanh gấp",
-] as const;
-
 const SAFETY_LOCKS = [
-  { id: "Khóa 1", name: "3D Che khuất & Làn song song", desc: "Đóng băng vận tốc ảo khi bị che khuất; tách làn bằng bề rộng vật lý + Depth 3D." },
-  { id: "Khóa 2", name: "Khóa Động năng", desc: "Đi chậm (< 11–15 km/h) đèn đỏ, bãi đỗ xe, ôm cua chậm không có xe lao nhanh → An toàn." },
-  { id: "Khóa 3", name: "Hành lang cong + Auto-Horizon", desc: "Tự bám đường chân trời thực, bẻ cong theo vô-lăng và dừng dưới bánh xe đi trước." },
-  { id: "Khóa 4", name: "Chống nhiễu 1 khung hình", desc: "Chặn lóe chói đèn/gạt mưa đột ngột, đòi hỏi 2 khung liên tiếp mới phát báo Đỏ." },
-  { id: "Khóa 5", name: "Hướng Pixel Thực & Đồng thuận AI", desc: "Bù xoay cầu cong, bắt buộc trượt pixel vào tâm cho cắt làn, loại xe ngược chiều làn bên và đồng thuận Fusion v2." },
+  { id: "Khóa 1", name: "3D Che khuất & Làn song song", desc: "Đóng băng vận tốc ảo khi bị che khuất; tách làn bằng bề rộng vật lý + độ sâu 3D." },
+  { id: "Khóa 2", name: "Khóa Động năng", desc: "Đi chậm (< 11–15 km/h) đèn đỏ, bãi đỗ xe, ôm cua chậm không có xe lao nhanh → giữ An toàn." },
+  { id: "Khóa 3", name: "Hành lang cong + Tự bám đường", desc: "Tự bám đường chân trời thực, bẻ cong theo vô-lăng và dừng dưới bánh xe đi trước." },
+  { id: "Khóa 4", name: "Chống nhiễu 1 khung hình", desc: "Chặn lóe chói đèn/gạt mưa đột ngột, đòi hỏi 2 khung liên tiếp mới báo Đỏ." },
+  { id: "Khóa 5", name: "Hướng Pixel & Đồng thuận AI", desc: "Bù xoay cầu cong, bắt buộc trượt pixel vào làn khi cắt làn, loại xe ngược chiều làn bên." },
 ];
 
 function interpolateTta(tauGrid: number[], ttaGrid: number[], tau: number): number {
   if (!tauGrid.length) return 0;
   if (tau <= tauGrid[0]) return ttaGrid[0];
-  if (tau >= tauGrid[tauGrid.length - 1]) return ttaGrid[ttaGrid.length - 1];
+  if (tau >= tauGrid[tauGrid.length - 1]) return ttaGrid[tauGrid.length - 1];
   for (let i = 0; i < tauGrid.length - 1; i++) {
     if (tau >= tauGrid[i] && tau <= tauGrid[i + 1]) {
       const f = (tau - tauGrid[i]) / Math.max(1e-6, tauGrid[i + 1] - tauGrid[i]);
@@ -177,6 +165,288 @@ function interpolateTta(tauGrid: number[], ttaGrid: number[], tau: number): numb
     }
   }
   return ttaGrid[0];
+}
+
+/** 2D Top-Down Road & Mini-Radar visual replay driven directly by real Nexar Test telemetry */
+function RoadScenarioReplay({
+  activeCase,
+  frame,
+  threshold,
+  status,
+}: {
+  activeCase: PipelineCase;
+  frame: PipelineFrame;
+  threshold: number;
+  status: "safe" | "caution" | "danger";
+}) {
+  const w = 720;
+  const h = 166;
+  const roadLeft = 178;
+  const roadW = 304;
+  const roadRight = roadLeft + roadW;
+  const centerX = roadLeft + roadW / 2;
+  const laneW = roadW / 3;
+
+  // Scroll dashed road lane markings proportionally to ego speed & timestamp
+  const dashOffset = ((frame.t * Math.max(6, frame.ego_kmh) * 2.1) % 28).toFixed(1);
+
+  const egoY = 122;
+  // Map real front vehicle distance (4m..45m) onto road depth (y=18..94)
+  const distClamped = frame.min_dist_m !== null ? Math.min(48, Math.max(4, frame.min_dist_m)) : 32;
+  const leadY = 18 + ((48 - distClamped) / 44) * 70;
+  const showLead = frame.n_ego > 0 || frame.min_dist_m !== null;
+  const brakeActive = frame.brake >= 0.35 || frame.aux[4] >= 0.45;
+  const cutinStrength = Math.max(frame.cutin, frame.aux[2]);
+  const showCutin = cutinStrength >= 0.32;
+  const v2vStrength = Math.max(frame.v2v, frame.aux[3]);
+  const showV2V = v2vStrength >= 0.22;
+
+  const coneFill =
+    status === "danger"
+      ? "rgba(244, 63, 94, 0.22)"
+      : status === "caution"
+      ? "rgba(251, 191, 36, 0.18)"
+      : "rgba(34, 211, 238, 0.13)";
+  const coneStroke =
+    status === "danger" ? "#f43f5e" : status === "caution" ? "#fbbf24" : "#22d3ee";
+
+  // Cut-in car moves closer to center lane as cutinStrength increases
+  const cutinX = centerX + laneW * (1.02 - 0.58 * Math.min(1, cutinStrength));
+  const cutinY = Math.min(102, Math.max(44, leadY + 14));
+
+  // Right-side vertical Risk Gauge
+  const gaugeX = 532;
+  const gaugeY = 24;
+  const gaugeH = 114;
+  const fillH = Math.round(Math.min(1, Math.max(0, frame.p_v2)) * gaugeH);
+  const thrY = gaugeY + (1 - Math.min(1, Math.max(0, threshold))) * gaugeH;
+
+  const ttcRemain =
+    activeCase.time_of_event !== null ? Math.max(0, activeCase.time_of_event - frame.t) : null;
+
+  return (
+    <div className="rounded-xl border border-slate-800 bg-[#050914] p-2.5">
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="w-full h-auto select-none"
+        role="img"
+        aria-label="Mô phỏng trực quan làn đường và khoảng cách xe theo thời gian thực"
+      >
+        <defs>
+          <linearGradient id="roadSurface" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#0f172a" />
+            <stop offset="100%" stopColor="#1e293b" stopOpacity="0.85" />
+          </linearGradient>
+          <linearGradient id="riskVertGrad" x1="0" y1="1" x2="0" y2="0">
+            <stop offset="0%" stopColor="#10b981" />
+            <stop offset="55%" stopColor="#f59e0b" />
+            <stop offset="100%" stopColor="#f43f5e" />
+          </linearGradient>
+        </defs>
+
+        {/* Left Info Column inside Canvas */}
+        <g>
+          <text x={14} y={24} fontSize={10} fill="#94a3b8" className="font-sans font-semibold">
+            MÔ PHỎNG TÌNH HUỐNG
+          </text>
+          <text x={14} y={44} fontSize={16} fill="#67e8f9" className="font-mono font-bold">
+            {frame.ego_kmh.toFixed(0)} km/h
+          </text>
+          <text x={14} y={60} fontSize={10.5} fill="#cbd5e1" className="font-sans">
+            Quanh xe: {frame.n_veh} phương tiện
+          </text>
+          <text x={14} y={76} fontSize={10.5} fill="#94a3b8" className="font-sans">
+            {activeCase.night_score >= 0.45 ? "Ánh sáng: Ban đêm" : "Ánh sáng: Ban ngày"}
+          </text>
+
+          {/* Countdown or Safe badge */}
+          <rect
+            x={14}
+            y={94}
+            width={146}
+            height={52}
+            rx={10}
+            fill={activeCase.target === 1 ? "rgba(244,63,94,0.10)" : "rgba(16,185,129,0.10)"}
+            stroke={activeCase.target === 1 ? "rgba(244,63,94,0.35)" : "rgba(16,185,129,0.35)"}
+          />
+          <text x={24} y={113} fontSize={9.5} fill="#94a3b8" className="font-sans">
+            {activeCase.target === 1 ? "Đếm ngược tới va chạm" : "Nhãn thật video"}
+          </text>
+          <text
+            x={24}
+            y={134}
+            fontSize={14}
+            fill={activeCase.target === 1 ? "#fda4af" : "#6ee7b7"}
+            className="font-mono font-bold"
+          >
+            {ttcRemain !== null ? `Còn ${ttcRemain.toFixed(2)} giây` : "Chuyến đi an toàn"}
+          </text>
+        </g>
+
+        {/* Center 3-Lane Top-Down Highway */}
+        <rect x={roadLeft} y={8} width={roadW} height={h - 16} rx={12} fill="url(#roadSurface)" stroke="#334155" strokeWidth={1.2} />
+        {/* Road edge lines */}
+        <line x1={roadLeft + 8} y1={14} x2={roadLeft + 8} y2={h - 14} stroke="#475569" strokeWidth={1.5} />
+        <line x1={roadRight - 8} y1={14} x2={roadRight - 8} y2={h - 14} stroke="#475569" strokeWidth={1.5} />
+        {/* Moving dashed lane dividers */}
+        <line
+          x1={roadLeft + laneW}
+          y1={14}
+          x2={roadLeft + laneW}
+          y2={h - 14}
+          stroke="#64748b"
+          strokeWidth={1.5}
+          strokeDasharray="12 16"
+          strokeDashoffset={-Number(dashOffset)}
+        />
+        <line
+          x1={roadLeft + 2 * laneW}
+          y1={14}
+          x2={roadLeft + 2 * laneW}
+          y2={h - 14}
+          stroke="#64748b"
+          strokeWidth={1.5}
+          strokeDasharray="12 16"
+          strokeDashoffset={-Number(dashOffset)}
+        />
+
+        {/* Ego Forward Radar / Safety Corridor */}
+        <polygon
+          points={`${centerX - 24},${egoY} ${centerX - 38},${showLead ? leadY + 26 : 16} ${centerX + 38},${showLead ? leadY + 26 : 16} ${centerX + 24},${egoY}`}
+          fill={coneFill}
+          stroke={coneStroke}
+          strokeWidth={1.2}
+          strokeDasharray="4 4"
+        />
+
+        {/* Ambient Left-Lane Car when surrounding traffic >= 3 */}
+        {frame.n_veh >= 3 && (
+          <g opacity={0.7}>
+            <rect x={roadLeft + laneW * 0.5 - 12} y={54} width={24} height={36} rx={6} fill="#334155" stroke="#64748b" strokeWidth={1.2} />
+            <rect x={roadLeft + laneW * 0.5 - 9} y={62} width={18} height={10} rx={2} fill="#0f172a" />
+          </g>
+        )}
+
+        {/* Ambient Right-Lane Car when surrounding traffic >= 5 and no cut-in */}
+        {frame.n_veh >= 5 && !showCutin && (
+          <g opacity={0.7}>
+            <rect x={roadLeft + laneW * 2.5 - 12} y={76} width={24} height={36} rx={6} fill="#334155" stroke="#64748b" strokeWidth={1.2} />
+            <rect x={roadLeft + laneW * 2.5 - 9} y={84} width={18} height={10} rx={2} fill="#0f172a" />
+          </g>
+        )}
+
+        {/* Front Lead Vehicle in Ego Lane */}
+        {showLead && (
+          <g>
+            {/* Distance measurement line */}
+            <line x1={centerX} y1={leadY + 34} x2={centerX} y2={egoY - 3} stroke={coneStroke} strokeWidth={1.2} strokeDasharray="3 3" />
+            <rect x={centerX - 14} y={leadY} width={28} height={34} rx={6} fill="#475569" stroke={brakeActive ? "#f43f5e" : "#94a3b8"} strokeWidth={1.6} />
+            <rect x={centerX - 10} y={leadY + 8} width={20} height={10} rx={2} fill="#0f172a" />
+            {/* Rear brake lights glow when braking */}
+            <rect x={centerX - 12} y={leadY + 30} width={7} height={3.5} rx={1.5} fill={brakeActive ? "#ef4444" : "#64748b"} />
+            <rect x={centerX + 5} y={leadY + 30} width={7} height={3.5} rx={1.5} fill={brakeActive ? "#ef4444" : "#64748b"} />
+            {/* Crisp Distance Tag */}
+            <rect x={centerX + 18} y={leadY + 7} width={58} height={18} rx={5} fill="#0b1120" stroke="#334155" />
+            <text x={centerX + 47} y={leadY + 19} textAnchor="middle" fontSize={10} fill="#e2e8f0" className="font-mono font-bold">
+              {frame.min_dist_m !== null ? `${frame.min_dist_m.toFixed(0)}m` : "Trước"}
+            </text>
+            {brakeActive && (
+              <text x={centerX} y={leadY - 4} textAnchor="middle" fontSize={9} fill="#fda4af" className="font-sans font-bold">
+                ĐÈN PHANH
+              </text>
+            )}
+          </g>
+        )}
+
+        {/* Sudden Cut-In Vehicle Sliding Inward */}
+        {showCutin && (
+          <g>
+            <line x1={cutinX - 14} y1={cutinY + 16} x2={centerX + 16} y2={cutinY + 8} stroke="#fbbf24" strokeWidth={2} strokeDasharray="4 3" />
+            <rect x={cutinX - 13} y={cutinY} width={26} height={34} rx={6} fill="#78350f" stroke="#fbbf24" strokeWidth={1.8} />
+            <text x={cutinX} y={cutinY - 4} textAnchor="middle" fontSize={9} fill="#fde68a" className="font-sans font-bold">
+              TẠT ĐẦU
+            </text>
+          </g>
+        )}
+
+        {/* V2V Converging Indicator Ahead */}
+        {showV2V && (
+          <g>
+            <circle cx={roadLeft + laneW * 0.65} cy={30} r={10} fill="rgba(244,63,94,0.22)" stroke="#f43f5e" strokeWidth={1.6} />
+            <text x={roadLeft + laneW * 0.65} y={33} textAnchor="middle" fontSize={8.5} fill="#fecdd3" className="font-mono font-bold">
+              V2V
+            </text>
+          </g>
+        )}
+
+        {/* Ego Vehicle (Our Car) */}
+        <g>
+          <rect x={centerX - 15} y={egoY} width={30} height={36} rx={7} fill="#0891b2" stroke="#67e8f9" strokeWidth={2} />
+          <rect x={centerX - 10} y={egoY + 8} width={20} height={11} rx={2.5} fill="#042f2e" />
+          <text x={centerX} y={egoY + 30} textAnchor="middle" fontSize={8.5} fill="#ecfeff" className="font-sans font-bold">
+            XE MÌNH
+          </text>
+        </g>
+
+        {/* Right Side: Live Risk Thermometer synced with Threshold τ */}
+        <g>
+          <text x={gaugeX + 12} y={16} textAnchor="middle" fontSize={9.5} fill="#94a3b8" className="font-sans font-semibold">
+            RỦI RO
+          </text>
+          <rect x={gaugeX} y={gaugeY} width={24} height={gaugeH} rx={7} fill="#0f172a" stroke="#334155" />
+          <rect
+            x={gaugeX + 3}
+            y={gaugeY + (gaugeH - fillH)}
+            width={18}
+            height={Math.max(4, fillH)}
+            rx={5}
+            fill="url(#riskVertGrad)"
+          />
+          {/* Threshold marker line */}
+          <line x1={gaugeX - 6} y1={thrY} x2={gaugeX + 30} y2={thrY} stroke="#fbbf24" strokeWidth={2} />
+          <text x={gaugeX + 35} y={thrY + 3.5} fontSize={10} fill="#fcd34d" className="font-mono font-bold">
+            Ngưỡng {(threshold * 100).toFixed(0)}%
+          </text>
+
+          {/* Current Risk & Decision Callout */}
+          <text
+            x={576}
+            y={48}
+            fontSize={24}
+            fill={status === "danger" ? "#fb7185" : status === "caution" ? "#fcd34d" : "#6ee7b7"}
+            className="font-mono font-bold"
+          >
+            {(frame.p_v2 * 100).toFixed(1)}%
+          </text>
+          <rect
+            x={576}
+            y={60}
+            width={126}
+            height={28}
+            rx={8}
+            fill={status === "danger" ? "#e11d48" : status === "caution" ? "#f59e0b" : "rgba(16,185,129,0.18)"}
+            stroke={status === "safe" ? "#34d399" : "none"}
+          />
+          <text
+            x={639}
+            y={78}
+            textAnchor="middle"
+            fontSize={11}
+            fill={status === "caution" ? "#020617" : "#ffffff"}
+            className="font-sans font-bold"
+          >
+            {status === "danger" ? "BÁO NGUY HIỂM" : status === "caution" ? "CHÚ Ý SỚM" : "AN TOÀN"}
+          </text>
+          <text x={576} y={108} fontSize={10} fill="#94a3b8" className="font-sans">
+            AI cũ (TSM): {(frame.p_tsm * 100).toFixed(0)}%
+          </text>
+          <text x={576} y={125} fontSize={10} fill="#cbd5e1" className="font-sans">
+            {frame.min_ttc_s !== null ? `TTC ước lượng: ${frame.min_ttc_s.toFixed(1)}s` : "Chưa có va chạm gần"}
+          </text>
+        </g>
+      </svg>
+    </div>
+  );
 }
 
 export default function BenchmarkDashboard() {
@@ -189,7 +459,6 @@ export default function BenchmarkDashboard() {
   const models = researchData.models as ModelEvalEntry[];
   const cases = researchData.pipeline_cases as PipelineCase[];
 
-  // Shared synchronized state between Left (Live Data Flow) & Right (Confusion Matrix & Metrics)
   const [selectedModelId, setSelectedModelId] = useState<string>(models[0]?.id ?? "v2_physics_vision");
   const [threshold, setThreshold] = useState<number>(models[0]?.calibrated_thresholds.fpr10 ?? 0.675);
   const [caseIdx, setCaseIdx] = useState<number>(0);
@@ -206,7 +475,7 @@ export default function BenchmarkDashboard() {
   const safeFrameIdx = Math.min(frameIdx, Math.max(0, frames.length - 1));
   const curFrame = frames[safeFrameIdx];
 
-  // Auto-playback at 5 FPS (200ms/step, matching real cached extraction rate)
+  // Auto-playback at 5 FPS
   useEffect(() => {
     if (!playing || !frames.length) return;
     const id = window.setInterval(() => {
@@ -235,7 +504,6 @@ export default function BenchmarkDashboard() {
       setFrameIdx(0);
       return;
     }
-    // Jump cleanly to peak risk frame (for accident) or mid-high activity frame (for normal)
     let peak = 0;
     for (let i = 1; i < targetFrames.length; i++) {
       if (targetFrames[i].p_v2 > targetFrames[peak].p_v2) peak = i;
@@ -243,7 +511,7 @@ export default function BenchmarkDashboard() {
     setFrameIdx(peak);
   };
 
-  // Live 225-video Confusion Matrix & Classification Metrics at current threshold τ
+  // Live 225-video Confusion Matrix & Metrics
   const liveEval = useMemo(() => {
     let tp = 0;
     let fp = 0;
@@ -271,35 +539,31 @@ export default function BenchmarkDashboard() {
     return { tp, fp, tn, fn, total, pos, neg, precision, recall, f1, accuracy, fpr, specificity, ttaAtTau };
   }, [activeModel, targets, threshold]);
 
-  // First alert time & TTA for the currently selected Left-Panel case at threshold τ
   const caseOutcome = useMemo(() => {
     if (!activeCase || !frames.length) {
       return { firstV2: null as number | null, firstTsm: null as number | null, ttaV2: null as number | null, verdict: "TN" };
     }
-    const firstV2Frame = frames.find((f) => f.p_v2 >= threshold) ?? null;
-    const firstTsmFrame = frames.find((f) => f.p_tsm >= threshold) ?? null;
-    const firstV2 = firstV2Frame ? firstV2Frame.t : null;
-    const firstTsm = firstTsmFrame ? firstTsmFrame.t : null;
+    const firstV2 = frames.find((f) => f.p_v2 >= threshold)?.t ?? null;
+    const firstTsm = frames.find((f) => f.p_tsm >= threshold)?.t ?? null;
     const ttaV2 =
       activeCase.target === 1 && activeCase.time_of_event !== null && firstV2 !== null
         ? Math.max(0, activeCase.time_of_event - firstV2)
         : null;
-    const predictedPos = firstV2 !== null;
     const verdict =
       activeCase.target === 1
-        ? predictedPos
+        ? firstV2 !== null
           ? "TP"
           : "FN"
-        : predictedPos
+        : firstV2 !== null
         ? "FP"
         : "TN";
     return { firstV2, firstTsm, ttaV2, verdict };
   }, [activeCase, frames, threshold]);
 
-  // Left-Panel synchronized trajectory chart geometry
+  // Synchronized Trajectory Chart
   const chartW = 720;
-  const chartH = 162;
-  const pad = { top: 14, right: 16, bottom: 24, left: 40 };
+  const chartH = 140;
+  const pad = { top: 12, right: 16, bottom: 22, left: 40 };
   const plotW = chartW - pad.left - pad.right;
   const plotH = chartH - pad.top - pad.bottom;
 
@@ -319,7 +583,7 @@ export default function BenchmarkDashboard() {
   const xOf = (t: number) => pad.left + ((t - chartData.minT) / Math.max(1e-3, chartData.maxT - chartData.minT)) * plotW;
   const yOf = (p: number) => pad.top + (1 - Math.min(1, Math.max(0, p))) * plotH;
 
-  const curStatus =
+  const curStatus: "safe" | "caution" | "danger" =
     curFrame && curFrame.p_v2 >= threshold
       ? "danger"
       : curFrame && curFrame.p_v2 >= Math.max(0.25, threshold * 0.65)
@@ -333,81 +597,78 @@ export default function BenchmarkDashboard() {
 
   return (
     <div className="space-y-4">
-      {/* Executive 4-Card Summary Strip */}
+      {/* Top 4 Executive Summary Cards (Plain Vietnamese + Verified Academic Figures) */}
       <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <div className="rounded-2xl border border-cyan-500/35 bg-surface-card p-3.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>AP Tổng (3-Seed Mean · Nexar)</span>
+            <span>Độ chính xác tổng thể (AP)</span>
             <Award className="h-4 w-4 text-cyan-400" aria-hidden="true" />
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold tracking-tight text-cyan-300 tabular-nums">
             {((v2BaselineRef.metrics.ap_3seed_mean ?? v2BaselineRef.metrics.ap_overall) * 100).toFixed(2)}%
           </div>
           <p className="mt-1 text-[11px] text-slate-400">
-            Triển khai <strong className="font-mono text-slate-200">{(v2BaselineRef.metrics.ap_overall * 100).toFixed(2)}%</strong> · ROC-AUC{" "}
-            <strong className="font-mono text-emerald-300">{(v2BaselineRef.metrics.roc_auc * 100).toFixed(2)}%</strong>
+            Trung bình 3 lần chạy · ROC-AUC <strong className="font-mono text-emerald-300">{(v2BaselineRef.metrics.roc_auc * 100).toFixed(1)}%</strong>
           </p>
         </div>
 
         <div className="rounded-2xl border border-slate-800/90 bg-surface-card p-3.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Dự báo sớm AP@2.0s</span>
+            <span>Cảnh báo sớm trước 2 giây</span>
             <Clock className="h-4 w-4 text-amber-400" aria-hidden="true" />
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold tracking-tight text-amber-300 tabular-nums">
             {((v2BaselineRef.metrics.ap20_3seed_mean ?? v2BaselineRef.metrics.ap_20) * 100).toFixed(2)}%
           </div>
           <p className="mt-1 text-[11px] text-slate-400">
-            mTTA <strong className="font-mono text-cyan-300">{v2BaselineRef.metrics.mtta.toFixed(2)}s</strong> · TTA@R80{" "}
-            <strong className="font-mono text-slate-200">{v2BaselineRef.metrics.tta_r80.toFixed(2)}s</strong>
+            Báo sớm trung bình <strong className="font-mono text-cyan-300">{v2BaselineRef.metrics.mtta.toFixed(2)} giây</strong> trước va chạm
           </p>
         </div>
 
         <div className="rounded-2xl border border-slate-800/90 bg-surface-card p-3.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Tốc độ thực tế (RTX 2060)</span>
+            <span>Tốc độ xử lý trực tiếp</span>
             <Radar className="h-4 w-4 text-emerald-400" aria-hidden="true" />
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold tracking-tight text-emerald-300 tabular-nums">
-            {v2BaselineRef.latency_ms.toFixed(1)} ms
+            {v2BaselineRef.fps.toFixed(1)} FPS
           </div>
           <p className="mt-1 text-[11px] text-slate-400">
-            <strong className="font-mono text-emerald-300">{v2BaselineRef.fps.toFixed(1)} FPS</strong> · YOLO11s-960 + 3D Depth + AI v2
+            Chỉ <strong className="font-mono text-emerald-300">{v2BaselineRef.latency_ms.toFixed(1)} ms</strong>/khung trên RTX 2060 (đủ 3D + AI)
           </p>
         </div>
 
         <div className="rounded-2xl border border-slate-800/90 bg-surface-card p-3.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Chống rò rỉ dữ liệu</span>
+            <span>Chống nhìn trước tương lai</span>
             <ShieldCheck className="h-4 w-4 text-cyan-400" aria-hidden="true" />
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold tracking-tight text-slate-50 tabular-nums">
             {eda.max_clip_end_minus_event_sec.toFixed(2)}s
           </div>
           <p className="mt-1 text-[11px] text-slate-400">
-            Nexar {eda.total_videos.toLocaleString()} video (1050/225/225) · Length AUC{" "}
-            <strong className="font-mono text-slate-200">{eda.splits.test.length_auc.toFixed(3)}</strong>
+            Cắt sạch trước va chạm · 1,500 video chuẩn (1050/225/225)
           </p>
         </div>
       </section>
 
       {/* =====================================================================
-          MAIN 2-PANEL SPLIT RESEARCH DASHBOARD
-          LEFT (7 cols): Live Real Data Flow (Raw -> Features -> Fusion -> Result)
-          RIGHT (5 cols): Confusion Matrix, F1-Score, Precision, Recall & Benchmarks
+          MAIN 2-PANEL SPLIT DASHBOARD
+          LEFT (7 cols): Visual Road Replay + Plain-Vietnamese 4-Step Flow
+          RIGHT (5 cols): Easy-to-Read Confusion Matrix + Live Plain Summary + Metrics
          ===================================================================== */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12 items-start">
-        {/* ================= LEFT PANEL: LIVE REAL DATA FLOW ================= */}
-        <section className="xl:col-span-7 rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3.5">
-          {/* Header + Playback Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+        {/* ================= LEFT PANEL: VISUAL DATA FLOW ================= */}
+        <section className="xl:col-span-7 rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3">
+          {/* Header + Play Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
             <div>
               <h2 className="flex items-center gap-2 text-sm font-bold text-slate-100">
                 <Activity className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-                Khung 1 · Luồng dữ liệu thực tế: Dữ liệu thô → Kết quả
+                Khung 1 · Xem dữ liệu chạy thực tế (Từ Camera → Cảnh báo)
               </h2>
               <p className="mt-0.5 text-[11px] text-slate-400">
-                Tái hiện từng khung hình (5 FPS) trên tập Test Nexar đóng băng — không cần GPU, đồng bộ trực tiếp với ngưỡng τ bên phải.
+                Chọn 1 tình huống thực tế rồi bấm <strong className="text-slate-200">Chạy thử</strong> để xem AI nhìn đường, đo khoảng cách và bật còi sớm như thế nào.
               </p>
             </div>
 
@@ -418,7 +679,7 @@ export default function BenchmarkDashboard() {
                   setPlaying(false);
                   setFrameIdx((i) => Math.max(0, i - 1));
                 }}
-                aria-label="Lùi 1 khung hình"
+                aria-label="Lùi 1 bước"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800 cursor-pointer"
               >
                 <SkipBack className="h-3.5 w-3.5" aria-hidden="true" />
@@ -429,15 +690,15 @@ export default function BenchmarkDashboard() {
                   if (!playing && safeFrameIdx >= frames.length - 1) setFrameIdx(0);
                   setPlaying((p) => !p);
                 }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-400 px-3 text-xs font-bold text-slate-950 hover:bg-cyan-300 transition-colors cursor-pointer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-400 px-3.5 text-xs font-bold text-slate-950 hover:bg-cyan-300 transition-colors cursor-pointer"
               >
                 {playing ? (
                   <>
-                    <Pause className="h-3.5 w-3.5" aria-hidden="true" /> Dừng
+                    <Pause className="h-3.5 w-3.5" aria-hidden="true" /> Tạm dừng
                   </>
                 ) : (
                   <>
-                    <Play className="h-3.5 w-3.5" aria-hidden="true" /> Chạy thực tế
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" /> Chạy thử
                   </>
                 )}
               </button>
@@ -447,7 +708,7 @@ export default function BenchmarkDashboard() {
                   setPlaying(false);
                   setFrameIdx((i) => Math.min(frames.length - 1, i + 1));
                 }}
-                aria-label="Tiến 1 khung hình"
+                aria-label="Tiến 1 bước"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800 cursor-pointer"
               >
                 <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
@@ -455,7 +716,7 @@ export default function BenchmarkDashboard() {
             </div>
           </div>
 
-          {/* 6 Real Nexar Test Case Selector Chips */}
+          {/* 6 Easy-to-Understand Scenario Buttons */}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {cases.map((c, idx) => {
               const selected = idx === caseIdx;
@@ -467,300 +728,141 @@ export default function BenchmarkDashboard() {
                   onClick={() => handleSelectCase(idx)}
                   className={`rounded-xl border px-2.5 py-2 text-left transition-colors cursor-pointer ${
                     selected
-                      ? "border-cyan-400/80 bg-cyan-500/10 text-slate-50"
+                      ? "border-cyan-400/80 bg-cyan-500/12 text-slate-50"
                       : "border-slate-800/90 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1 text-[10px] font-mono">
-                    <span className={`font-semibold ${isPos ? "text-rose-400" : "text-emerald-400"}`}>
-                      {c.tag}
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <span className={`inline-flex items-center gap-1 font-semibold ${isPos ? "text-rose-400" : "text-emerald-400"}`}>
+                      <span className={`h-1.5 w-1.5 rounded-full ${isPos ? "bg-rose-400" : "bg-emerald-400"}`} aria-hidden="true" />
+                      {isPos ? "Có tai nạn" : "Đi an toàn"}
                     </span>
-                    <span className="text-slate-500">#{c.video_id}</span>
+                    <span className="font-mono text-slate-500">#{c.video_id}</span>
                   </div>
                   <div className="mt-0.5 truncate text-[11px] font-semibold text-slate-100">
-                    {c.title}
+                    {c.title.replace(/^(Va chạm|Bình thường)\s—\s/, "")}
                   </div>
                 </button>
               );
             })}
           </div>
 
-          {/* Interactive Timeline Scrub Bar */}
+          {/* LIVE 2D TOP-DOWN ROAD SIMULATION (Instant 3-second comprehension!) */}
           {activeCase && curFrame && (
-            <div className="rounded-xl border border-slate-800/80 bg-slate-950/70 px-3 py-2.5 space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span className="text-slate-300">{activeCase.description}</span>
-                <span className="font-mono tabular-nums text-cyan-300">
-                  Khung {safeFrameIdx + 1}/{frames.length} · t = {curFrame.t.toFixed(2)}s
-                  {activeCase.time_of_event !== null && (
-                    <span className="ml-2 text-rose-300">
-                      (còn {Math.max(0, activeCase.time_of_event - curFrame.t).toFixed(2)}s tới va chạm)
-                    </span>
-                  )}
-                </span>
-              </div>
-              <input
-                type="range"
-                aria-label="Tua khung hình dữ liệu thực tế"
-                min={0}
-                max={Math.max(0, frames.length - 1)}
-                value={safeFrameIdx}
-                onChange={(e) => {
-                  setPlaying(false);
-                  setFrameIdx(parseInt(e.target.value, 10));
-                }}
-                className="w-full accent-cyan-400 cursor-pointer"
-              />
-            </div>
+            <RoadScenarioReplay
+              activeCase={activeCase}
+              frame={curFrame}
+              threshold={threshold}
+              status={curStatus}
+            />
           )}
 
-          {/* 4-Stage Visual Data Pipeline (Live at current frame t) */}
-          {curFrame && (
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-              {/* Stage 1: Raw Input */}
-              <div className="rounded-xl border border-slate-800 bg-[#070c18] p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                    <Database className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-                    Bước 1 · Dữ liệu thô
-                  </span>
-                  <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                    1280×720 · 5 FPS
-                  </span>
+          {/* Compact 4-Step Plain-Vietnamese Transformation Strip */}
+          {curFrame && activeCase && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-[11px]">
+              <div className="rounded-xl border border-slate-800 bg-[#070c18] p-2.5">
+                <div className="text-[10px] font-bold text-cyan-300">1. Camera thu vào</div>
+                <div className="mt-1 font-semibold text-slate-100">
+                  {curFrame.ego_kmh.toFixed(0)} km/h · {curFrame.n_veh} xe
                 </div>
-                <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] tabular-nums">
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">Tốc độ xe mình</div>
-                    <div className="font-bold text-cyan-300">{curFrame.ego_kmh.toFixed(0)} km/h</div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">Xe phát hiện / Làn</div>
-                    <div className="font-bold text-slate-100">
-                      {curFrame.n_veh} xe <span className="text-slate-400">({curFrame.n_ego} làn)</span>
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">Ánh sáng / Ban đêm</div>
-                    <div className="font-semibold text-slate-200">
-                      {activeCase.night_score >= 0.45 ? "Ban đêm" : "Ban ngày"} ({Math.round(activeCase.brightness * 100)}%)
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">Chống rò rỉ</div>
-                    <div className="font-semibold text-emerald-300">
-                      {activeCase.time_of_event !== null ? `Cắt ≤ ${(activeCase.time_of_event - 0.05).toFixed(1)}s` : "Video an toàn"}
-                    </div>
-                  </div>
+                <div className="mt-0.5 text-[10px] text-slate-400">
+                  {activeCase.night_score >= 0.45 ? "Đường tối / ban đêm" : "Ban ngày rõ nét"}
                 </div>
               </div>
 
-              {/* Stage 2: Parallel Dual-Stream Feature Extraction */}
-              <div className="rounded-xl border border-slate-800 bg-[#070c18] p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                    <Layers className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                    Bước 2 · Trích xuất 40-D + 512-D
-                  </span>
-                  <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
-                    Dual-Stream
-                  </span>
+              <div className="rounded-xl border border-slate-800 bg-[#070c18] p-2.5">
+                <div className="text-[10px] font-bold text-amber-300">2. AI đo khoảng cách</div>
+                <div className="mt-1 font-semibold text-slate-100">
+                  {curFrame.min_dist_m !== null ? `Cách ${curFrame.min_dist_m.toFixed(1)}m` : "Làn trước thoáng"}
                 </div>
-                <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px] tabular-nums">
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">Gần nhất</div>
-                    <div className="font-bold text-slate-100">
-                      {curFrame.min_dist_m !== null ? `${curFrame.min_dist_m.toFixed(1)}m` : "--"}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">TTC min</div>
-                    <div className={`font-bold ${curFrame.min_ttc_s !== null && curFrame.min_ttc_s <= 2.2 ? "text-rose-400" : "text-slate-100"}`}>
-                      {curFrame.min_ttc_s !== null ? `${curFrame.min_ttc_s.toFixed(1)}s` : "--"}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-slate-900/80 px-2 py-1.5">
-                    <div className="text-[10px] font-sans text-slate-400">Thu hẹp</div>
-                    <div className="font-bold text-slate-100">{curFrame.closing_kmh.toFixed(0)} km/h</div>
-                  </div>
-                </div>
-                <div className="space-y-1 text-[10px] font-mono tabular-nums">
-                  {[
-                    { lbl: "Vật lý Ego (40-D)", val: curFrame.raw_ego, col: "bg-rose-400" },
-                    { lbl: "Hội tụ V2V / Tạt đầu", val: Math.max(curFrame.v2v, curFrame.cutin), col: "bg-amber-400" },
-                    { lbl: "Thị giác TSM (512-D)", val: curFrame.raw_tsm, col: "bg-cyan-400" },
-                  ].map((b) => (
-                    <div key={b.lbl} className="flex items-center gap-2">
-                      <span className="w-32 truncate font-sans text-slate-400">{b.lbl}</span>
-                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-900">
-                        <div className={`h-full rounded-full ${b.col} transition-all duration-150`} style={{ width: `${Math.round(b.val * 100)}%` }} />
-                      </div>
-                      <span className="w-8 text-right text-slate-300">{Math.round(b.val * 100)}%</span>
-                    </div>
-                  ))}
+                <div className="mt-0.5 text-[10px] text-slate-400">
+                  {curFrame.min_ttc_s !== null
+                    ? `Va chạm sau ~${curFrame.min_ttc_s.toFixed(1)}s`
+                    : curFrame.brake >= 0.35
+                    ? "Phát hiện đèn phanh"
+                    : "Chưa thu hẹp nguy hiểm"}
                 </div>
               </div>
 
-              {/* Stage 3: Causal Physics-Vision Fusion Network */}
-              <div className="rounded-xl border border-slate-800 bg-[#070c18] p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-300">
-                    <Cpu className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-                    Bước 3 · Hợp nhất Nhân quả (v2)
-                  </span>
-                  <span className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
-                    AdaLEA · T=3.03
-                  </span>
+              <div className="rounded-xl border border-slate-800 bg-[#070c18] p-2.5">
+                <div className="text-[10px] font-bold text-cyan-300">3. AI chấm rủi ro</div>
+                <div className="mt-1 font-mono text-sm font-bold text-slate-100 tabular-nums">
+                  {(curFrame.p_v2 * 100).toFixed(1)}%
                 </div>
-                <div className="space-y-1.5 text-[10px] font-mono tabular-nums">
-                  {AUX_LABELS.map((lbl, idx) => {
-                    const val = curFrame.aux[idx] ?? 0;
-                    return (
-                      <div key={lbl} className="flex items-center gap-2">
-                        <span className="w-28 truncate font-sans text-slate-400">{lbl}</span>
-                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-900">
-                          <div
-                            className={`h-full rounded-full transition-all duration-150 ${
-                              val >= 0.65 ? "bg-rose-400" : val >= 0.4 ? "bg-amber-400" : "bg-cyan-400/80"
-                            }`}
-                            style={{ width: `${Math.round(val * 100)}%` }}
-                          />
-                        </div>
-                        <span className="w-8 text-right text-slate-200">{Math.round(val * 100)}%</span>
-                      </div>
-                    );
-                  })}
+                <div className="mt-0.5 text-[10px] text-slate-400">
+                  So với bản cũ: {(curFrame.p_tsm * 100).toFixed(0)}%
                 </div>
               </div>
 
-              {/* Stage 4: Final Calibrated Decision + Verdict */}
               <div
-                className={`rounded-xl border p-3 flex flex-col justify-between gap-2 transition-colors ${
-                  curStatus === "danger"
-                    ? "border-rose-500/60 bg-rose-950/20"
-                    : curStatus === "caution"
-                    ? "border-amber-500/50 bg-amber-950/15"
-                    : "border-emerald-500/35 bg-emerald-950/10"
+                className={`rounded-xl border p-2.5 ${
+                  caseOutcome.verdict === "TP" || caseOutcome.verdict === "TN"
+                    ? "border-emerald-500/40 bg-emerald-950/15"
+                    : "border-rose-500/40 bg-rose-950/20"
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-200">
-                    <Gauge className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-                    Bước 4 · Kết quả &amp; Ngưỡng τ
-                  </span>
-                  <span
-                    className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-bold ${
-                      caseOutcome.verdict === "TP" || caseOutcome.verdict === "TN"
-                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                        : "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                    }`}
-                  >
-                    Cả video: {caseOutcome.verdict}
-                  </span>
+                <div className="text-[10px] font-bold text-slate-300">4. Kết quả cả chuyến</div>
+                <div
+                  className={`mt-1 font-bold ${
+                    caseOutcome.verdict === "TP" || caseOutcome.verdict === "TN"
+                      ? "text-emerald-300"
+                      : "text-rose-300"
+                  }`}
+                >
+                  {activeCase.target === 1
+                    ? caseOutcome.ttaV2 !== null
+                      ? `Báo sớm +${caseOutcome.ttaV2.toFixed(2)}s`
+                      : "Chưa vượt ngưỡng"
+                    : caseOutcome.firstV2 === null
+                    ? "An toàn, không nhầm"
+                    : "Bị báo nhầm (FP)"}
                 </div>
-
-                <div className="flex items-baseline justify-between gap-2">
-                  <div>
-                    <div className="text-[10px] text-slate-400">Xác suất rủi ro P(t)</div>
-                    <div
-                      className={`font-mono text-2xl font-bold tabular-nums ${
-                        curStatus === "danger"
-                          ? "text-rose-400"
-                          : curStatus === "caution"
-                          ? "text-amber-300"
-                          : "text-emerald-300"
-                      }`}
-                    >
-                      {(curFrame.p_v2 * 100).toFixed(1)}%
-                    </div>
-                  </div>
-                  <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" aria-hidden="true" />
-                  <div className="text-right">
-                    <div className="text-[10px] text-slate-400">So với ngưỡng τ = {(threshold * 100).toFixed(0)}%</div>
-                    <span
-                      className={`mt-0.5 inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold ${
-                        curStatus === "danger"
-                          ? "bg-rose-600 text-white"
-                          : curStatus === "caution"
-                          ? "bg-amber-400 text-slate-950"
-                          : "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                      }`}
-                    >
-                      {curStatus === "danger" ? (
-                        <>
-                          <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" /> NGUY HIỂM
-                        </>
-                      ) : curStatus === "caution" ? (
-                        <>
-                          <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" /> CHÚ Ý SỚM
-                        </>
-                      ) : (
-                        <>
-                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" /> AN TOÀN
-                        </>
-                      )}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-1 border-t border-slate-800/70 pt-2 font-mono text-[11px] tabular-nums text-slate-300">
-                  {activeCase.target === 1 ? (
-                    <>
-                      <span>
-                        Báo sớm (TTA):{" "}
-                        <strong className={caseOutcome.ttaV2 !== null ? "text-cyan-300" : "text-rose-400"}>
-                          {caseOutcome.ttaV2 !== null ? `+${caseOutcome.ttaV2.toFixed(2)}s` : "Bỏ sót (FN)"}
-                        </strong>
-                      </span>
-                      <span className="text-slate-400">TSM đỉnh {(activeCase.max_p_tsm * 100).toFixed(0)}%</span>
-                    </>
-                  ) : (
-                    <>
-                      <span>
-                        Mức 2:{" "}
-                        <strong className={caseOutcome.firstV2 === null ? "text-emerald-300" : "text-amber-300"}>
-                          {caseOutcome.firstV2 === null ? "Không báo giả" : "Báo giả (FP)"}
-                        </strong>
-                      </span>
-                      <span className="text-slate-400">
-                        TSM:{" "}
-                        <strong className={caseOutcome.firstTsm !== null ? "text-rose-400" : "text-emerald-300"}>
-                          {caseOutcome.firstTsm !== null ? "Báo giả!" : "An toàn"}
-                        </strong>
-                      </span>
-                    </>
-                  )}
+                <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                  Kết luận: {caseOutcome.verdict}
                 </div>
               </div>
             </div>
           )}
 
-          {/* Synchronized Interactive Trajectory Chart (Click to scrub!) */}
-          <div className="rounded-xl border border-slate-800 bg-[#060a14] p-3">
-            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-              <div className="flex flex-wrap items-center gap-3.5">
+          {/* Timeline Slider + Clickable Risk Chart */}
+          <div className="rounded-xl border border-slate-800 bg-[#060a14] p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-3 text-slate-400">
                 <span className="flex items-center gap-1.5 text-cyan-300 font-medium">
-                  <span className="h-2 w-2 rounded-full bg-cyan-400" aria-hidden="true" /> Mức 2 Fusion v2
+                  <span className="h-2 w-2 rounded-full bg-cyan-400" aria-hidden="true" /> AI mới (Mức 2)
                 </span>
                 <span className="flex items-center gap-1.5 text-slate-400">
-                  <span className="h-2 w-2 rounded-full bg-slate-500" aria-hidden="true" /> Baseline TSM
+                  <span className="h-2 w-2 rounded-full bg-slate-500" aria-hidden="true" /> AI cũ (TSM)
                 </span>
                 <span className="flex items-center gap-1.5 text-amber-300 font-mono">
-                  <span className="inline-block w-3 border-t border-dashed border-amber-400" aria-hidden="true" /> τ = {(threshold * 100).toFixed(0)}%
+                  <span className="inline-block w-3 border-t border-dashed border-amber-400" aria-hidden="true" /> Ngưỡng báo {(threshold * 100).toFixed(0)}%
                 </span>
-                {activeCase?.time_of_event !== null && (
-                  <span className="flex items-center gap-1 text-rose-400 font-mono">
-                    <span className="inline-block h-2.5 w-0.5 bg-rose-500" aria-hidden="true" /> Va chạm {activeCase.time_of_event.toFixed(1)}s
-                  </span>
-                )}
               </div>
-              <span className="text-[10px] text-slate-500">Bấm lên đồ thị để nhảy tới khung bất kỳ</span>
+              {curFrame && (
+                <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+                  Giây {curFrame.t.toFixed(1)}s ({safeFrameIdx + 1}/{frames.length})
+                </span>
+              )}
             </div>
+
+            <input
+              type="range"
+              aria-label="Kéo để tua thời gian mô phỏng"
+              min={0}
+              max={Math.max(0, frames.length - 1)}
+              value={safeFrameIdx}
+              onChange={(e) => {
+                setPlaying(false);
+                setFrameIdx(parseInt(e.target.value, 10));
+              }}
+              className="w-full accent-cyan-400 cursor-pointer"
+            />
 
             <svg
               viewBox={`0 0 ${chartW} ${chartH}`}
               className="w-full h-auto cursor-pointer select-none"
               role="img"
-              aria-label="Đồ thị diễn biến rủi ro theo thời gian từ dữ liệu thô"
+              aria-label="Đồ thị so sánh xác suất rủi ro giữa AI mới và AI cũ"
               onClick={(e) => {
                 if (!frames.length) return;
                 const rect = e.currentTarget.getBoundingClientRect();
@@ -782,12 +884,12 @@ export default function BenchmarkDashboard() {
             >
               <defs>
                 <linearGradient id="dashV2Area" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.25" />
+                  <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.24" />
                   <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.0" />
                 </linearGradient>
               </defs>
 
-              {[0, 0.25, 0.5, 0.75, 1].map((v) => (
+              {[0, 0.5, 1].map((v) => (
                 <g key={v}>
                   <line x1={pad.left} y1={yOf(v)} x2={pad.left + plotW} y2={yOf(v)} stroke="#1e293b" />
                   <text x={pad.left - 7} y={yOf(v) + 3.5} textAnchor="end" fontSize={9.5} fill="#94a3b8" className="font-mono">
@@ -796,18 +898,6 @@ export default function BenchmarkDashboard() {
                 </g>
               ))}
 
-              {activeCase?.time_of_alert !== null && (
-                <line
-                  x1={xOf(activeCase.time_of_alert)}
-                  y1={pad.top}
-                  x2={xOf(activeCase.time_of_alert)}
-                  y2={pad.top + plotH}
-                  stroke="#eab308"
-                  strokeWidth={1.1}
-                  strokeDasharray="3 3"
-                  opacity={0.7}
-                />
-              )}
               {activeCase?.time_of_event !== null && (
                 <line
                   x1={xOf(activeCase.time_of_event)}
@@ -833,7 +923,6 @@ export default function BenchmarkDashboard() {
               {chartData.tsmPath && <path d={chartData.tsmPath} fill="none" stroke="#64748b" strokeWidth={1.4} strokeOpacity={0.8} />}
               {chartData.v2Path && <path d={chartData.v2Path} fill="none" stroke="#22d3ee" strokeWidth={2.3} />}
 
-              {/* Live Moving Playhead */}
               {curFrame && (
                 <g>
                   <line
@@ -852,7 +941,7 @@ export default function BenchmarkDashboard() {
               {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
                 const t = chartData.minT + frac * (chartData.maxT - chartData.minT);
                 return (
-                  <text key={frac} x={xOf(t)} y={pad.top + plotH + 16} textAnchor="middle" fontSize={9.5} fill="#94a3b8" className="font-mono">
+                  <text key={frac} x={xOf(t)} y={pad.top + plotH + 15} textAnchor="middle" fontSize={9.5} fill="#94a3b8" className="font-mono">
                     {t.toFixed(1)}s
                   </text>
                 );
@@ -861,21 +950,21 @@ export default function BenchmarkDashboard() {
           </div>
         </section>
 
-        {/* ================= RIGHT PANEL: CONFUSION MATRIX & METRICS ================= */}
-        <section className="xl:col-span-5 rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3.5">
-          {/* Header + Model Selector */}
-          <div className="space-y-2.5 border-b border-slate-800/80 pb-3">
+        {/* ================= RIGHT PANEL: PLAIN METRICS & CONFUSION MATRIX ================= */}
+        <section className="xl:col-span-5 rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3">
+          {/* Header + Model Switcher */}
+          <div className="space-y-2 border-b border-slate-800/80 pb-2.5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="flex items-center gap-2 text-sm font-bold text-slate-100">
                 <SlidersHorizontal className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-                Khung 2 · Ma trận nhầm lẫn &amp; Thông số (N = {activeModel.n_videos})
+                Khung 2 · Kết quả kiểm thử (225 video)
               </h2>
               <span className="rounded-md border border-slate-800 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
-                Nexar Test
+                112 Tai nạn · 113 An toàn
               </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 xl:grid-cols-2">
+            <div className="grid grid-cols-2 gap-1.5">
               {models.map((m) => {
                 const active = m.id === activeModel.id;
                 return (
@@ -899,20 +988,20 @@ export default function BenchmarkDashboard() {
             </div>
           </div>
 
-          {/* Interactive Threshold Presets + Live Slider (synced with Left Panel) */}
+          {/* 3 Easy-to-Understand Sensitivity Modes */}
           <div className="rounded-xl border border-slate-800/90 bg-[#070c18] p-3 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-medium text-slate-300">Điểm làm việc &amp; Ngưỡng quyết định τ</span>
-              <span className="font-mono font-bold text-amber-300 tabular-nums">
-                τ = {(threshold * 100).toFixed(1)}%
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-200">Chọn độ nhạy cảnh báo</span>
+              <span className="font-mono text-[11px] font-bold text-amber-300 tabular-nums">
+                Ngưỡng τ = {(threshold * 100).toFixed(1)}%
               </span>
             </div>
 
             <div className="grid grid-cols-3 gap-1.5">
               {[
-                { key: "best_f1" as const, label: "Best-F1", val: activeModel.calibrated_thresholds.best_f1 },
-                { key: "fpr10" as const, label: "FPR ≤ 10%", val: activeModel.calibrated_thresholds.fpr10 },
-                { key: "fpr5" as const, label: "FPR ≤ 5%", val: activeModel.calibrated_thresholds.fpr5 },
+                { key: "best_f1", title: "Nhạy tối đa", tech: "Best-F1", val: activeModel.calibrated_thresholds.best_f1 },
+                { key: "fpr10", title: "Cân bằng", tech: "FPR ≤ 10%", val: activeModel.calibrated_thresholds.fpr10 },
+                { key: "fpr5", title: "Ít làm phiền", tech: "FPR ≤ 5%", val: activeModel.calibrated_thresholds.fpr5 },
               ].map((op) => {
                 const isSel = Math.abs(threshold - op.val) < 0.008;
                 return (
@@ -920,14 +1009,14 @@ export default function BenchmarkDashboard() {
                     key={op.key}
                     type="button"
                     onClick={() => setThreshold(op.val)}
-                    className={`rounded-lg border px-2 py-1.5 text-center font-mono text-[11px] transition-colors cursor-pointer ${
+                    className={`rounded-lg border px-2 py-1.5 text-center transition-colors cursor-pointer ${
                       isSel
-                        ? "border-amber-400/80 bg-amber-500/15 text-amber-200 font-bold"
+                        ? "border-amber-400/80 bg-amber-500/15 text-amber-200"
                         : "border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800"
                     }`}
                   >
-                    <div className="font-sans text-[10px]">{op.label}</div>
-                    <div>{(op.val * 100).toFixed(1)}%</div>
+                    <div className="text-[11px] font-bold">{op.title}</div>
+                    <div className="font-mono text-[10px] text-slate-400">{op.tech}</div>
                   </button>
                 );
               })}
@@ -935,7 +1024,7 @@ export default function BenchmarkDashboard() {
 
             <input
               type="range"
-              aria-label="Kéo ngưỡng quyết định để cập nhật ma trận nhầm lẫn"
+              aria-label="Kéo độ nhạy cảnh báo"
               min={0.1}
               max={0.95}
               step={0.005}
@@ -945,149 +1034,106 @@ export default function BenchmarkDashboard() {
             />
           </div>
 
-          {/* 2x2 Interactive Confusion Matrix (Accessible numbers + labels + rates) */}
+          {/* Easy-to-Read 2x2 Confusion Matrix */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="font-bold uppercase tracking-wider text-slate-300">
-                Ma trận nhầm lẫn (Confusion Matrix)
-              </span>
-              <span className="font-mono text-slate-400 tabular-nums">
-                {liveEval.pos} Tai nạn · {liveEval.neg} Bình thường
-              </span>
+              <span className="font-bold text-slate-200">Ma trận nhầm lẫn (Confusion Matrix)</span>
+              <span className="font-mono text-[10px] text-slate-400">Tự tính theo ngưỡng τ</span>
             </div>
 
-            <div className="grid grid-cols-[92px_1fr_1fr] gap-1.5 text-xs">
+            <div className="grid grid-cols-[88px_1fr_1fr] gap-1.5 text-xs">
               <div />
-              <div className="text-center font-mono text-[10px] font-semibold uppercase text-slate-400">
-                Dự báo: Cảnh báo
+              <div className="text-center text-[10px] font-semibold text-slate-400">AI báo Nguy hiểm</div>
+              <div className="text-center text-[10px] font-semibold text-slate-400">AI báo An toàn</div>
+
+              <div className="flex flex-col justify-center pr-1 text-right">
+                <span className="text-[11px] font-semibold text-rose-300">Thật: Tai nạn</span>
+                <span className="font-mono text-[10px] text-slate-500">{liveEval.pos} video</span>
               </div>
-              <div className="text-center font-mono text-[10px] font-semibold uppercase text-slate-400">
-                Dự báo: An toàn
+              <div className="rounded-xl border border-emerald-500/45 bg-emerald-500/15 p-2 text-center">
+                <div className="text-[10px] font-bold text-emerald-300">Bắt đúng (TP)</div>
+                <div className="font-mono text-xl font-bold text-emerald-200 tabular-nums">{liveEval.tp}</div>
+                <div className="font-mono text-[10px] text-emerald-300/90 tabular-nums">{(liveEval.recall * 100).toFixed(1)}%</div>
+              </div>
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/12 p-2 text-center">
+                <div className="text-[10px] font-bold text-rose-300">Bỏ sót (FN)</div>
+                <div className="font-mono text-xl font-bold text-rose-200 tabular-nums">{liveEval.fn}</div>
+                <div className="font-mono text-[10px] text-rose-300/90 tabular-nums">{((1 - liveEval.recall) * 100).toFixed(1)}%</div>
               </div>
 
-              {/* Row 1: Actual Positive */}
               <div className="flex flex-col justify-center pr-1 text-right">
-                <span className="text-[11px] font-semibold text-rose-300">Thực tế: Tai nạn</span>
-                <span className="font-mono text-[10px] text-slate-500">N = {liveEval.pos}</span>
+                <span className="text-[11px] font-semibold text-emerald-300">Thật: An toàn</span>
+                <span className="font-mono text-[10px] text-slate-500">{liveEval.neg} video</span>
               </div>
-              <div className="rounded-xl border border-emerald-500/45 bg-emerald-500/15 p-2.5 text-center">
-                <div className="font-mono text-[10px] font-bold text-emerald-300">TP · Bắt đúng</div>
-                <div className="mt-0.5 font-mono text-xl font-bold text-emerald-200 tabular-nums">{liveEval.tp}</div>
-                <div className="font-mono text-[10px] text-emerald-300/90 tabular-nums">
-                  {(liveEval.recall * 100).toFixed(1)}% Recall
-                </div>
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 p-2 text-center">
+                <div className="text-[10px] font-bold text-amber-300">Báo nhầm (FP)</div>
+                <div className="font-mono text-xl font-bold text-amber-200 tabular-nums">{liveEval.fp}</div>
+                <div className="font-mono text-[10px] text-amber-300/90 tabular-nums">{(liveEval.fpr * 100).toFixed(1)}%</div>
               </div>
-              <div className="rounded-xl border border-rose-500/40 bg-rose-500/12 p-2.5 text-center">
-                <div className="font-mono text-[10px] font-bold text-rose-300">FN · Bỏ sót</div>
-                <div className="mt-0.5 font-mono text-xl font-bold text-rose-200 tabular-nums">{liveEval.fn}</div>
-                <div className="font-mono text-[10px] text-rose-300/90 tabular-nums">
-                  {((1 - liveEval.recall) * 100).toFixed(1)}% Miss
-                </div>
-              </div>
-
-              {/* Row 2: Actual Negative */}
-              <div className="flex flex-col justify-center pr-1 text-right">
-                <span className="text-[11px] font-semibold text-emerald-300">Thực tế: An toàn</span>
-                <span className="font-mono text-[10px] text-slate-500">N = {liveEval.neg}</span>
-              </div>
-              <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 p-2.5 text-center">
-                <div className="font-mono text-[10px] font-bold text-amber-300">FP · Báo giả</div>
-                <div className="mt-0.5 font-mono text-xl font-bold text-amber-200 tabular-nums">{liveEval.fp}</div>
-                <div className="font-mono text-[10px] text-amber-300/90 tabular-nums">
-                  {(liveEval.fpr * 100).toFixed(1)}% FPR
-                </div>
-              </div>
-              <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/10 p-2.5 text-center">
-                <div className="font-mono text-[10px] font-bold text-cyan-300">TN · Đúng an toàn</div>
-                <div className="mt-0.5 font-mono text-xl font-bold text-cyan-200 tabular-nums">{liveEval.tn}</div>
-                <div className="font-mono text-[10px] text-cyan-300/90 tabular-nums">
-                  {(liveEval.specificity * 100).toFixed(1)}% Spec
-                </div>
+              <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/10 p-2 text-center">
+                <div className="text-[10px] font-bold text-cyan-300">Đúng an toàn (TN)</div>
+                <div className="font-mono text-xl font-bold text-cyan-200 tabular-nums">{liveEval.tn}</div>
+                <div className="font-mono text-[10px] text-cyan-300/90 tabular-nums">{(liveEval.specificity * 100).toFixed(1)}%</div>
               </div>
             </div>
           </div>
 
-          {/* 6 Live Classification Metrics (F1, Precision, Recall, Accuracy, FPR, TTA@τ) */}
-          <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+          {/* Plain-Vietnamese Live Summary Sentence (Zero Jargon!) */}
+          <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.06] px-3 py-2.5 text-xs leading-relaxed text-slate-200">
+            <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold text-cyan-300">
+              <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              Đọc nhanh bằng lời tại mức nhạy này:
+            </div>
+            Cứ <strong className="font-mono text-white">10 lần</strong> còi kêu thì có khoảng{" "}
+            <strong className="font-mono text-emerald-300">{(liveEval.precision * 10).toFixed(1)} lần</strong> là tai nạn thật
+            (báo sớm trung bình <strong className="font-mono text-amber-300">{liveEval.ttaAtTau.toFixed(2)} giây</strong>). Trên{" "}
+            <strong className="font-mono text-white">{liveEval.neg}</strong> chuyến đi bình thường, hệ thống giữ yên tĩnh đúng{" "}
+            <strong className="font-mono text-cyan-300">{liveEval.tn} chuyến</strong> ({(liveEval.specificity * 100).toFixed(1)}%).
+          </div>
+
+          {/* 4 Core Clear Metrics + 2 Compact Summary Stats */}
+          <div className="grid grid-cols-2 gap-2 font-mono tabular-nums">
             {[
-              { lbl: "F1-Score", val: `${(liveEval.f1 * 100).toFixed(1)}%`, sub: "Cân bằng P & R", tone: "text-cyan-300 border-cyan-500/35" },
-              { lbl: "Precision", val: `${(liveEval.precision * 100).toFixed(1)}%`, sub: "Độ tin cậy còi", tone: "text-emerald-300 border-slate-800" },
-              { lbl: "Recall", val: `${(liveEval.recall * 100).toFixed(1)}%`, sub: "Độ phủ tai nạn", tone: "text-slate-100 border-slate-800" },
-              { lbl: "Accuracy", val: `${(liveEval.accuracy * 100).toFixed(1)}%`, sub: `${liveEval.tp + liveEval.tn}/${liveEval.total} đúng`, tone: "text-slate-100 border-slate-800" },
-              { lbl: "FPR (Báo giả)", val: `${(liveEval.fpr * 100).toFixed(1)}%`, sub: `${liveEval.fp}/${liveEval.neg} an toàn`, tone: liveEval.fpr <= 0.12 ? "text-emerald-300 border-slate-800" : "text-amber-300 border-amber-500/30" },
-              { lbl: "TTA @ τ", val: `${liveEval.ttaAtTau.toFixed(2)}s`, sub: "Báo sớm TB", tone: "text-amber-300 border-slate-800" },
+              { lbl: "F1-Score", val: `${(liveEval.f1 * 100).toFixed(1)}%`, desc: "Cân bằng bắt đúng & ít nhầm", tone: "text-cyan-300 border-cyan-500/35" },
+              { lbl: "Precision", val: `${(liveEval.precision * 100).toFixed(1)}%`, desc: "Còi kêu có đúng thật không?", tone: "text-emerald-300 border-slate-800" },
+              { lbl: "Recall", val: `${(liveEval.recall * 100).toFixed(1)}%`, desc: "Bắt được bao nhiêu % tai nạn?", tone: "text-slate-100 border-slate-800" },
+              { lbl: "FPR (Báo nhầm)", val: `${(liveEval.fpr * 100).toFixed(1)}%`, desc: `${liveEval.fp}/${liveEval.neg} chuyến an toàn`, tone: liveEval.fpr <= 0.12 ? "text-emerald-300 border-slate-800" : "text-amber-300 border-amber-500/35" },
             ].map((k) => (
-              <div key={k.lbl} className={`rounded-xl border bg-[#070c18] px-2.5 py-2 ${k.tone}`}>
-                <div className="font-sans text-[10px] text-slate-400">{k.lbl}</div>
-                <div className="mt-0.5 text-base font-bold">{k.val}</div>
-                <div className="font-sans text-[10px] text-slate-500 truncate">{k.sub}</div>
+              <div key={k.lbl} className={`rounded-xl border bg-[#070c18] px-3 py-2 ${k.tone}`}>
+                <div className="flex items-baseline justify-between gap-1">
+                  <span className="font-sans text-[11px] font-medium text-slate-300">{k.lbl}</span>
+                  <span className="text-base font-bold">{k.val}</span>
+                </div>
+                <div className="mt-0.5 font-sans text-[10px] text-slate-400 truncate">{k.desc}</div>
               </div>
             ))}
           </div>
 
-          {/* Horizon Decay Bar Chart (AP@0.5s -> 1.0s -> 1.5s -> 2.0s) */}
-          <div className="rounded-xl border border-slate-800/90 bg-[#070c18] p-3 space-y-2">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-200">
-                Độ bền dự báo theo chân trời (AP@0.5s → 2.0s)
-              </span>
-              <span className="font-mono text-[10px] text-slate-400">
-                mAP 4H: <strong className="text-cyan-300">{(activeModel.metrics.map_horizons * 100).toFixed(1)}%</strong>
-              </span>
-            </div>
-
-            <div className="space-y-1.5 font-mono text-[11px] tabular-nums">
-              {[
-                { h: "AP@0.5s", val: activeModel.metrics.ap_05, ref: v2BaselineRef.metrics.ap_05 },
-                { h: "AP@1.0s", val: activeModel.metrics.ap_10, ref: v2BaselineRef.metrics.ap_10 },
-                { h: "AP@1.5s", val: activeModel.metrics.ap_15, ref: v2BaselineRef.metrics.ap_15 },
-                { h: "AP@2.0s", val: activeModel.metrics.ap_20, ref: v2BaselineRef.metrics.ap_20 },
-              ].map((row) => (
-                <div key={row.h} className="flex items-center gap-2">
-                  <span className="w-14 text-slate-400">{row.h}</span>
-                  <div className="relative h-2.5 flex-1 overflow-hidden rounded-full bg-slate-900">
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-cyan-300 transition-all duration-200"
-                      style={{ width: `${Math.round(row.val * 100)}%` }}
-                    />
-                    {activeModel.id !== v2BaselineRef.id && (
-                      <span
-                        title={`Mức 2 Fusion: ${(row.ref * 100).toFixed(1)}%`}
-                        className="absolute top-0 bottom-0 w-0.5 bg-amber-300"
-                        style={{ left: `${Math.round(row.ref * 100)}%` }}
-                      />
-                    )}
-                  </div>
-                  <span className="w-12 text-right font-semibold text-slate-100">{(row.val * 100).toFixed(1)}%</span>
-                </div>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-2 font-mono text-[10px] text-slate-400 tabular-nums">
-              <span>AP Tổng: <strong className="text-cyan-300">{(activeModel.metrics.ap_overall * 100).toFixed(2)}%</strong></span>
-              <span>ROC-AUC: <strong className="text-slate-200">{(activeModel.metrics.roc_auc * 100).toFixed(2)}%</strong></span>
-              <span>mTTA: <strong className="text-amber-300">{activeModel.metrics.mtta.toFixed(2)}s</strong></span>
-              <span>FPR@R80: <strong className="text-emerald-300">{(activeModel.metrics.fpr_r80 * 100).toFixed(1)}%</strong></span>
-            </div>
+          {/* Compact Accuracy + Benchmark Horizon Bar */}
+          <div className="rounded-xl border border-slate-800/90 bg-[#070c18] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-300">
+            <span>Accuracy: <strong className="text-white">{(liveEval.accuracy * 100).toFixed(1)}%</strong></span>
+            <span>AP Tổng: <strong className="text-cyan-300">{(activeModel.metrics.ap_overall * 100).toFixed(1)}%</strong></span>
+            <span>AP@2s: <strong className="text-emerald-300">{(activeModel.metrics.ap_20 * 100).toFixed(1)}%</strong></span>
+            <span>mTTA: <strong className="text-amber-300">{activeModel.metrics.mtta.toFixed(2)}s</strong></span>
           </div>
         </section>
       </div>
 
       {/* =====================================================================
-          COMPACT TABBED ACADEMIC REFERENCE SECTION (Full Benchmarks & 5 Locks)
+          ACADEMIC REFERENCE TABLES (For Professor / Thesis Committee)
          ===================================================================== */}
       <section className="rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
           <div className="flex items-center gap-2">
             <Table2 className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-            <h2 className="text-sm font-bold text-slate-100">Bảng số liệu học thuật chi tiết</h2>
+            <h2 className="text-sm font-bold text-slate-100">Chi tiết học thuật &amp; Bảng so sánh đầy đủ</h2>
           </div>
 
           <div className="flex flex-wrap gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs">
             {[
-              { id: "rq1" as const, label: "RQ1 & Mức 2 (N=225)" },
+              { id: "rq1" as const, label: "So sánh mô hình (N=225)" },
               { id: "ablation" as const, label: "Đối chứng 3-Seed" },
-              { id: "locks" as const, label: "Cross-Domain & 5 Khóa" },
+              { id: "locks" as const, label: "5 Khóa & Cross-Domain" },
             ].map((t) => (
               <button
                 key={t.id}
