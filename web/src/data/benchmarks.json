@@ -142,9 +142,9 @@
     }
   ],
   "level2_fusion": {
-    "hardware_latency_ms": 71.8,
-    "hardware_fps": 13.9,
-    "selected_checkpoint": "Level2_PhysicsVision_AdaLEA + Depth-Anything-V2 3D (seed=102, T=3.03)",
+    "hardware_latency_ms": 46.4,
+    "hardware_fps": 21.5,
+    "selected_checkpoint": "Level2_PhysicsVision_AdaLEA + YOLO11s-960 + 3D Depth (seed=102, T=3.03)",
     "calibrated_thresholds": {
       "caution_default": 0.45,
       "danger_default": 0.72,
