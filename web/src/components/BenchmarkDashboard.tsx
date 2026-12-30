@@ -21,6 +21,10 @@ import {
 } from "lucide-react";
 import benchmarksData from "@/data/benchmarks.json";
 import researchData from "@/data/research_dashboard.json";
+import TrainingCurvesSection, {
+  type LatencyBreakdown,
+  type TrainingCurveEntry,
+} from "./TrainingCurvesSection";
 
 interface ModelEvalEntry {
   id: string;
@@ -146,12 +150,12 @@ interface ExternalTestRow {
   mean_effective_fps: number;
 }
 
-const SAFETY_LOCKS = [
-  { id: "Khóa 1", name: "3D Che khuất & Làn song song", desc: "Đóng băng vận tốc ảo khi bị che khuất; tách làn bằng bề rộng vật lý + độ sâu 3D." },
-  { id: "Khóa 2", name: "Khóa Động năng", desc: "Đi chậm (< 11–15 km/h) đèn đỏ, bãi đỗ xe, ôm cua chậm không có xe lao nhanh → giữ An toàn." },
-  { id: "Khóa 3", name: "Hành lang cong + Tự bám đường", desc: "Tự bám đường chân trời thực, bẻ cong theo vô-lăng và dừng dưới bánh xe đi trước." },
-  { id: "Khóa 4", name: "Chống nhiễu 1 khung hình", desc: "Chặn lóe chói đèn/gạt mưa đột ngột, đòi hỏi 2 khung liên tiếp mới báo Đỏ." },
-  { id: "Khóa 5", name: "Hướng Pixel & Đồng thuận AI", desc: "Bù xoay cầu cong, bắt buộc trượt pixel vào làn khi cắt làn, loại xe ngược chiều làn bên." },
+const SAFETY_GATES = [
+  { id: "Ngưỡng 1", name: "3D Che khuất & Tách làn", desc: "Đóng băng vận tốc ảo khi bị che khuất; tách làn bằng bề rộng vật lý + độ sâu 3D." },
+  { id: "Ngưỡng 2", name: "Ngưỡng Động năng (<15 km/h)", desc: "Đi chậm đèn đỏ, bãi đỗ xe, ôm cua chậm không có xe lao nhanh → giữ An toàn." },
+  { id: "Ngưỡng 3", name: "Hành lang cong + Chân trời", desc: "Tự bám đường chân trời thực, bẻ cong theo vô-lăng và dừng dưới bánh xe đi trước." },
+  { id: "Ngưỡng 4", name: "Lọc chói/gạt mưa 2 khung", desc: "Chặn lóe chói đèn/gạt mưa đột ngột, đòi hỏi 2 khung liên tiếp mới báo Đỏ." },
+  { id: "Ngưỡng 5", name: "Hướng Pixel & Đồng thuận AI", desc: "Bù xoay cầu cong, bắt buộc trượt pixel vào làn khi cắt làn, loại xe ngược chiều làn bên." },
 ];
 
 function interpolateTta(tauGrid: number[], ttaGrid: number[], tau: number): number {
@@ -640,6 +644,8 @@ export default function BenchmarkDashboard() {
   const targets = researchData.targets as number[];
   const models = researchData.models as ModelEvalEntry[];
   const cases = researchData.pipeline_cases as PipelineCase[];
+  const trainingCurves = ((researchData as unknown as { training_curves?: TrainingCurveEntry[] }).training_curves ?? []);
+  const latencyBreakdown = (researchData as unknown as { latency_breakdown?: LatencyBreakdown }).latency_breakdown;
 
   const [selectedModelId, setSelectedModelId] = useState<string>(models[0]?.id ?? "v2_physics_vision");
   const [threshold, setThreshold] = useState<number>(models[0]?.calibrated_thresholds.fpr10 ?? 0.675);
@@ -1329,6 +1335,11 @@ export default function BenchmarkDashboard() {
       </div>
 
       {/* =====================================================================
+          MULTI-MODEL TRAINING CURVES (LOSS & VAL AP) + RTX 2060 LATENCY
+         ===================================================================== */}
+      <TrainingCurvesSection curves={trainingCurves} latency={latencyBreakdown} />
+
+      {/* =====================================================================
           ACADEMIC REFERENCE TABLES (For Professor / Thesis Committee)
          ===================================================================== */}
       <section className="rounded-2xl border border-slate-800/90 bg-surface-card p-4 space-y-3">
@@ -1342,7 +1353,7 @@ export default function BenchmarkDashboard() {
             {[
               { id: "rq1" as const, label: "So sánh mô hình (N=225)" },
               { id: "ablation" as const, label: "Đối chứng 3-Seed" },
-              { id: "locks" as const, label: "5 Khóa & Cross-Domain" },
+              { id: "locks" as const, label: "5 Ngưỡng lọc & Cross-Domain" },
             ].map((t) => (
               <button
                 key={t.id}
@@ -1444,7 +1455,7 @@ export default function BenchmarkDashboard() {
         {refTab === "locks" && (
           <div className="space-y-3">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-              {SAFETY_LOCKS.map((lk) => (
+              {SAFETY_GATES.map((lk) => (
                 <div key={lk.id} className="rounded-xl border border-slate-800 bg-[#070c18] p-2.5">
                   <div className="flex items-center gap-1.5 text-[11px] font-bold text-cyan-300">
                     <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
