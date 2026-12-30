@@ -7,6 +7,8 @@ export interface TrainingEpochPoint {
   epoch: number;
   train_loss: number;
   train_loss_sd?: number;
+  val_loss?: number;
+  val_loss_sd?: number;
   val_ap: number;
   val_ap_sd?: number;
   val_map4h: number;
@@ -52,6 +54,7 @@ const COMPARE_DASH = ["", "6 3", "2 3", "8 3 2 3", "4 2", "1 3", "10 3", "3 2"];
 
 export default function TrainingCurvesSection({ curves, latency }: Props) {
   const [viewMode, setViewMode] = useState<"single" | "compare">("single");
+  const [compareMetric, setCompareMetric] = useState<"val_ap" | "val_loss">("val_ap");
   const [selectedId, setSelectedId] = useState<string>(curves[0]?.id ?? "v2_physics_vision");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -74,11 +77,18 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
-  // Single-model Loss scale
-  const lossVals = pts.flatMap((p) => [
-    Math.max(0, p.train_loss - (p.train_loss_sd ?? 0)),
-    p.train_loss + (p.train_loss_sd ?? 0),
-  ]);
+  // Single-model Train Loss vs Val Loss scale (shared Y-axis for direct overfitting check)
+  const hasValLoss = pts.some((p) => typeof p.val_loss === "number");
+  const lossVals = pts.flatMap((p) => {
+    const arr = [
+      Math.max(0, p.train_loss - (p.train_loss_sd ?? 0)),
+      p.train_loss + (p.train_loss_sd ?? 0),
+    ];
+    if (typeof p.val_loss === "number") {
+      arr.push(Math.max(0, p.val_loss - (p.val_loss_sd ?? 0)), p.val_loss + (p.val_loss_sd ?? 0));
+    }
+    return arr;
+  });
   const lossMin = Math.max(0, Math.floor((Math.min(...lossVals) - 0.03) * 10) / 10);
   const lossMax = Math.max(lossMin + 0.2, Math.ceil((Math.max(...lossVals) + 0.04) * 10) / 10);
 
@@ -117,6 +127,17 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
     .map((p, i) => `${i === 0 ? "M" : "L"}${xOfEp(p.epoch, pts.length).toFixed(1)},${yOfLoss(p.train_loss).toFixed(1)}`)
     .join(" ");
   const lossBand = buildBand(pts, pts.length, yOfLoss, (p) => p.train_loss, (p) => p.train_loss_sd ?? 0);
+  const valLossLine = hasValLoss
+    ? pts
+        .map(
+          (p, i) =>
+            `${i === 0 ? "M" : "L"}${xOfEp(p.epoch, pts.length).toFixed(1)},${yOfLoss(p.val_loss ?? p.train_loss).toFixed(1)}`
+        )
+        .join(" ")
+    : "";
+  const valLossBand = hasValLoss
+    ? buildBand(pts, pts.length, yOfLoss, (p) => p.val_loss ?? p.train_loss, (p) => p.val_loss_sd ?? 0)
+    : "";
 
   const apLine = pts
     .map((p, i) => `${i === 0 ? "M" : "L"}${xOfEp(p.epoch, pts.length).toFixed(1)},${yOfAp(p.val_ap).toFixed(1)}`)
@@ -154,8 +175,15 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
   const cmpPlotH = cmpH - cmpPad.top - cmpPad.bottom;
   const cmpApMin = 0.50;
   const cmpApMax = 0.86;
+  const allValLosses = curves.flatMap((c) =>
+    c.mean_curve.map((p) => p.val_loss).filter((v): v is number => typeof v === "number")
+  );
+  const cmpLossMin = allValLosses.length ? Math.max(0, Math.floor((Math.min(...allValLosses) - 0.05) * 10) / 10) : 0.0;
+  const cmpLossMax = allValLosses.length ? Math.max(cmpLossMin + 0.3, Math.ceil((Math.max(...allValLosses) + 0.05) * 10) / 10) : 1.0;
   const xCmp = (frac: number) => cmpPad.left + frac * cmpPlotW;
   const yCmp = (v: number) => cmpPad.top + (1 - (v - cmpApMin) / (cmpApMax - cmpApMin)) * cmpPlotH;
+  const yCmpLoss = (v: number) =>
+    cmpPad.top + (1 - (v - cmpLossMin) / Math.max(1e-4, cmpLossMax - cmpLossMin)) * cmpPlotH;
 
   const moduleColors = ["#22d3ee", "#a78bfa", "#10b981", "#f59e0b", "#64748b"];
 
@@ -248,13 +276,18 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
                 {inspectedPt.epoch === bestEp && <span className="ml-1 text-emerald-300">(Best-Val)</span>}
               </span>
               <span className="text-rose-300">
-                Loss: <strong>{inspectedPt.train_loss.toFixed(4)}</strong>
+                Train Loss: <strong>{inspectedPt.train_loss.toFixed(4)}</strong>
               </span>
+              {typeof inspectedPt.val_loss === "number" && (
+                <span className="text-amber-300">
+                  Val Loss: <strong>{inspectedPt.val_loss.toFixed(4)}</strong>
+                </span>
+              )}
               <span className="text-cyan-300">
                 Val AP: <strong>{(inspectedPt.val_ap * 100).toFixed(2)}%</strong>
                 {(inspectedPt.val_ap_sd ?? 0) > 0 && ` ±${((inspectedPt.val_ap_sd ?? 0) * 100).toFixed(1)}%`}
               </span>
-              <span className="text-amber-300">
+              <span className="text-emerald-300">
                 mAP4H: <strong>{(inspectedPt.val_map4h * 100).toFixed(2)}%</strong>
               </span>
             </div>
@@ -262,14 +295,19 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
 
           {/* Synchronized 2-Chart Grid: Train Loss | Val AP & mAP4H */}
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-            {/* LEFT: Train Loss */}
+            {/* LEFT: Train Loss vs Val Loss */}
             <div className="rounded-xl border border-slate-800 bg-[#060a14] p-3">
               <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                <span className="font-bold text-slate-200">1. Hàm mất mát huấn luyện (Train Loss ↓)</span>
-                <span className="flex items-center gap-2 text-[10px] text-slate-400">
+                <span className="font-bold text-slate-200">1. Hàm mất mát: Train Loss vs Val Loss (↓)</span>
+                <span className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
                   <span className="inline-flex items-center gap-1 text-rose-300">
-                    <span className="h-0.5 w-3 bg-rose-400 inline-block" /> Loss (Mean ± SD)
+                    <span className="h-0.5 w-3 bg-rose-400 inline-block" /> Train Loss
                   </span>
+                  {hasValLoss && (
+                    <span className="inline-flex items-center gap-1 text-amber-300">
+                      <span className="inline-block w-3 border-t-2 border-dashed border-amber-400" /> Val Loss
+                    </span>
+                  )}
                   <span className="inline-flex items-center gap-1 text-emerald-300">
                     <span className="inline-block w-3 border-t border-dashed border-emerald-400" /> Best Ep {bestEp}
                   </span>
@@ -280,7 +318,7 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
                 tabIndex={0}
                 className="w-full h-auto cursor-crosshair select-none focus:outline-none focus:ring-1 focus:ring-cyan-400/70 rounded"
                 role="img"
-                aria-label={`Biểu đồ Train Loss theo Epoch của ${active.short_name}. Dùng phím mũi tên trái phải để xem từng epoch.`}
+                aria-label={`Biểu đồ Train Loss và Val Loss theo Epoch của ${active.short_name}. Dùng phím mũi tên trái phải để xem từng epoch.`}
                 onMouseMove={handleSvgPointer}
                 onMouseLeave={() => setHoverIdx(null)}
                 onKeyDown={handleSvgKeyDown}
@@ -305,8 +343,20 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
                   strokeWidth={1.3}
                   strokeDasharray="4 3"
                 />
+                {valLossBand && <path d={valLossBand} fill="#f59e0b" fillOpacity={0.14} />}
                 {lossBand && <path d={lossBand} fill="#f43f5e" fillOpacity={0.16} />}
+                {valLossLine && <path d={valLossLine} fill="none" stroke="#f59e0b" strokeWidth={2.0} strokeDasharray="5 3" />}
                 <path d={lossLine} fill="none" stroke="#f43f5e" strokeWidth={2.2} />
+                {typeof inspectedPt.val_loss === "number" && (
+                  <circle
+                    cx={xOfEp(inspectedPt.epoch, pts.length)}
+                    cy={yOfLoss(inspectedPt.val_loss)}
+                    r={4.0}
+                    fill="#fbbf24"
+                    stroke="#050811"
+                    strokeWidth={1.5}
+                  />
+                )}
                 <circle
                   cx={xOfEp(inspectedPt.epoch, pts.length)}
                   cy={yOfLoss(inspectedPt.train_loss)}
@@ -402,29 +452,70 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
         /* Multi-Model Normalized Comparison (0..100% of Training Progress) */
         <div className="rounded-xl border border-slate-800 bg-[#060a14] p-3 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="font-bold text-slate-200">So sánh đường cong hội tụ Val AP toàn bộ {curves.length} mô hình (Chuẩn hóa 0% → 100% tiến độ Epoch)</span>
-            <span className="font-mono text-[10px] text-emerald-300">Fusion v2 dẫn đầu ổn định nhất (Val AP 81.9% · Test 82.8 ± 1.0%)</span>
+            <span className="font-bold text-slate-200">
+              So sánh đường cong {compareMetric === "val_ap" ? "Val AP (↑)" : "Val Loss (↓)"} toàn bộ {curves.length} mô hình (0% → 100% Epoch)
+            </span>
+            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() => setCompareMetric("val_ap")}
+                className={`rounded px-2 py-0.5 font-semibold cursor-pointer ${
+                  compareMetric === "val_ap" ? "bg-cyan-400 text-slate-950" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Val AP ↑
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompareMetric("val_loss")}
+                className={`rounded px-2 py-0.5 font-semibold cursor-pointer ${
+                  compareMetric === "val_loss" ? "bg-amber-400 text-slate-950" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Val Loss ↓
+              </button>
+            </div>
           </div>
-          <svg viewBox={`0 0 ${cmpW} ${cmpH}`} className="w-full h-auto select-none" role="img" aria-label="So sánh Val AP giữa các mô hình">
-            {[0.55, 0.65, 0.75, 0.85].map((v) => (
-              <g key={v}>
-                <line x1={cmpPad.left} y1={yCmp(v)} x2={cmpPad.left + cmpPlotW} y2={yCmp(v)} stroke="#1e293b" />
-                <text x={cmpPad.left - 8} y={yCmp(v) + 3.5} textAnchor="end" fontSize={10.5} fill="#94a3b8" className="font-mono">
-                  {(v * 100).toFixed(0)}%
-                </text>
-              </g>
-            ))}
+          <svg viewBox={`0 0 ${cmpW} ${cmpH}`} className="w-full h-auto select-none" role="img" aria-label="So sánh Val AP hoặc Val Loss giữa các mô hình">
+            {compareMetric === "val_ap"
+              ? [0.55, 0.65, 0.75, 0.85].map((v) => (
+                  <g key={v}>
+                    <line x1={cmpPad.left} y1={yCmp(v)} x2={cmpPad.left + cmpPlotW} y2={yCmp(v)} stroke="#1e293b" />
+                    <text x={cmpPad.left - 8} y={yCmp(v) + 3.5} textAnchor="end" fontSize={10.5} fill="#94a3b8" className="font-mono">
+                      {(v * 100).toFixed(0)}%
+                    </text>
+                  </g>
+                ))
+              : [0, 0.33, 0.67, 1].map((f) => {
+                  const v = cmpLossMin + f * (cmpLossMax - cmpLossMin);
+                  return (
+                    <g key={f}>
+                      <line x1={cmpPad.left} y1={yCmpLoss(v)} x2={cmpPad.left + cmpPlotW} y2={yCmpLoss(v)} stroke="#1e293b" />
+                      <text x={cmpPad.left - 8} y={yCmpLoss(v) + 3.5} textAnchor="end" fontSize={10.5} fill="#94a3b8" className="font-mono">
+                        {v.toFixed(2)}
+                      </text>
+                    </g>
+                  );
+                })}
             {curves.map((c, ci) => {
               const isHero = c.id === "v2_physics_vision";
               const path = c.mean_curve
                 .map((p, i) => {
                   const frac = i / Math.max(1, c.mean_curve.length - 1);
-                  return `${i === 0 ? "M" : "L"}${xCmp(frac).toFixed(1)},${yCmp(Math.max(cmpApMin, Math.min(cmpApMax, p.val_ap))).toFixed(1)}`;
+                  const yv =
+                    compareMetric === "val_ap"
+                      ? yCmp(Math.max(cmpApMin, Math.min(cmpApMax, p.val_ap)))
+                      : yCmpLoss(Math.max(cmpLossMin, Math.min(cmpLossMax, p.val_loss ?? p.train_loss)));
+                  return `${i === 0 ? "M" : "L"}${xCmp(frac).toFixed(1)},${yv.toFixed(1)}`;
                 })
                 .join(" ");
               const pkIdx = Math.max(0, c.best_epoch_mean_curve - 1);
               const pk = c.mean_curve[pkIdx] ?? c.mean_curve[c.mean_curve.length - 1];
               const pkFrac = pkIdx / Math.max(1, c.mean_curve.length - 1);
+              const pkY =
+                compareMetric === "val_ap"
+                  ? yCmp(pk.val_ap)
+                  : yCmpLoss(Math.max(cmpLossMin, Math.min(cmpLossMax, pk.val_loss ?? pk.train_loss)));
               return (
                 <g key={c.id}>
                   <path
@@ -435,7 +526,7 @@ export default function TrainingCurvesSection({ curves, latency }: Props) {
                     strokeOpacity={isHero ? 1 : 0.82}
                     strokeDasharray={COMPARE_DASH[ci % COMPARE_DASH.length]}
                   />
-                  <circle cx={xCmp(pkFrac)} cy={yCmp(pk.val_ap)} r={isHero ? 4.8 : 3.2} fill={c.color} stroke="#050811" strokeWidth={1.3} />
+                  <circle cx={xCmp(pkFrac)} cy={pkY} r={isHero ? 4.8 : 3.2} fill={c.color} stroke="#050811" strokeWidth={1.3} />
                 </g>
               );
             })}
